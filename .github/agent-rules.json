@@ -3,7 +3,7 @@
   "source": {
     "repository": "Flachzange/FHEM_Agent_Rules",
     "path": "AGENTS.md",
-    "revision": "aca10cf0be6a8ed4119fa7befa03c899d082cf32"
+    "revision": "c1bc7fef0f49d874b534983ee9de662069e64a08"
   },
   "supplement": "AGENTS-MATTER.md"
 }
