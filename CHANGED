@@ -1,1 +1,1 @@
-2026-11-28  MATTERDevice V0.55: Use Matter Infrastructure as the automatic structural endpoint group. Existing custom group assignments remain. MATTER remains V0.48.
+2026-12-08  MATTERDevice V0.56: Return undef explicitly after successful root lifecycle notification; avoid spurious NTFY return logs without changing availability or events. MATTER remains V0.48.

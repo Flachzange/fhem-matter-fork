@@ -13,7 +13,7 @@ use Scalar::Util qw(blessed);
 our $init_done; # FHEM startup: statefile and attributes are not yet restored
 our $unicodeEncoding; # FHEM supports both unicode and legacy UTF-8 byte strings.
 
-my $MATTERDevice_version = "V0.55 28.11.2026";
+my $MATTERDevice_version = "V0.56 08.12.2026";
 
 # Globale Matter-Metadaten-IDs. Sie werden unabhängig von der clusterspezifischen
 # Attributdefinition verarbeitet. EventList (0xFFFA) wird für ältere
@@ -1116,6 +1116,7 @@ sub MATTERDevice_Notify($$) {
     }
     MATTERDevice_InvalidateAvailability($hash) if $startup;
     MATTERDevice_SetRootState($hash, 'unknown');
+    return undef;
 }
 
 sub MATTERDevice_Define($$) {

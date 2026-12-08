@@ -418,7 +418,10 @@ is($state->($temp),'15.5 °C / 48 %','offline reports cannot change the display'
 $perl->('MATTER_Close($defs{io})');
 is($state->($temp),'15.5 °C / 48 %','IO loss preserves endpoint display');
 is($state->('MATTER_Display'),'unknown','IO loss changes only root reachability');
-$perl->('DoTrigger(q(global),q(REREADCFG))');
+$perl->('readingsSingleUpdate($defs{MATTER_Display},q(state),q(online),0)');
+unlike($perl->('DoTrigger(q(global),q(REREADCFG))'), qr/\bMATTER_Display:unknown\b/,
+       'REREADCFG does not leak the new root state as a NotifyFn return');
+is($state->('MATTER_Display'),'unknown','REREADCFG still invalidates restored root status');
 is($state->($temp),'15.5 °C / 48 %','REREADCFG restores presentation from persisted data');
 # A second IO with the same node ID stays isolated.
 $cmd->('define ioOther MATTER 127.0.0.1 9; attr ioOther disable 1');
