@@ -228,7 +228,7 @@ close $poll;
 # a valid reading or refresh its timestamp. Readings and display share the text API.
 for my $row (
     [0x000A,'257/0','state',[qw(not_fully_locked locked unlocked unlatched)]],
-    [0x0076,'92/0','alarmExpressedState',[qw(normal smoke_alarm co_alarm battery_alert testing hardware_fault end_of_service interconnect_smoke interconnect_co)]],
+    [0x0076,'92/0','alarm',[qw(normal smoke_alarm co_alarm battery_alert testing hardware_fault end_of_service interconnect_smoke interconnect_co)]],
     [0x002C,'91/0','airQuality',[qw(unknown good fair moderate poor very_poor extremely_poor)]],
 ) {
     my ($type,$path,$reading,$values)=@$row;
@@ -268,10 +268,11 @@ for my $bad (12,48,63,64,undef,'opening') {
     is_deeply($device->($cover)->{Readings}{wcOperationalStatus},$before,'invalid/reserved bitmap fields preserve the last reading');
 }
 my $alarm=$name_for{0x0076};
-$cmd->("attr $alarm stateFormat alarmExpressedState");
+ok(!exists $device->($alarm)->{Readings}{alarmExpressedState},'no obsolete alarm alias is created by snapshot or live reports');
+$cmd->("attr $alarm stateFormat alarm");
 $report->(0x0076,'92/0',2);
 is($state->($alarm),'co_alarm','a plain reading stateFormat gets the same human-readable alarm');
-$cmd->("attr $alarm stateFormat { 'alarm: ' . ReadingsVal(\$name,q(alarmExpressedState),q(?)) }");
+$cmd->("attr $alarm stateFormat { 'alarm: ' . ReadingsVal(\$name,q(alarm),q(?)) }");
 $report->(0x0076,'92/0',0);
 is($state->($alarm),'alarm: normal','Perl stateFormat observes converted reading values');
 $cmd->("deleteattr $alarm stateFormat");
@@ -279,7 +280,7 @@ is($state->($alarm),'normal','default returns to the same readable source');
 $cmd->("define alarmObserved notify $alarm:.* { push \@{\$defs{$alarm}{test_events}}, [\$EVENT,\$defs{$alarm}{STATE}] }");
 $report->(0x0076,'92/0',8);
 my $alarm_event=decode_json($perl->('JSON->new->ascii->encode($defs{' . $alarm . '}{test_events})'));
-is_deeply($alarm_event,[['alarmExpressedState: interconnect_co','interconnect_co']], 'notify sees identical readable alarm reading and display');
+is_deeply($alarm_event,[['alarm: interconnect_co','interconnect_co']], 'notify sees identical readable alarm reading and display');
 # HVAC: no assumption that a setpoint is actual temperature or actual fan speed.
 my $thermo=$name_for{0x0301};
 for my $row ([3,'cool; measured: 21 °C; cool: unknown'],[1,'auto; measured: 21 °C; heat: 22 °C; cool: unknown'],[0,'off; measured: 21 °C']) {
@@ -449,7 +450,7 @@ is($device->('io')->{Internals}{FVERSION}, $device->('ioOther')->{Internals}{FVE
 is($device->($temp)->{Internals}{FVERSION}, $device_version, 'Device version is restored without server contact');
 is($state->($humid),'restored 48','startup evaluates the configured override from restored readings');
 is($state->($temp),'15.5 °C / 48 %','saved readings/types restore the default without a server report');
-is($device->($alarm)->{Readings}{alarmExpressedState}{Value},'interconnect_co','readable alarm survives the actual statefile loader');
+is($device->($alarm)->{Readings}{alarm}{Value},'interconnect_co','readable alarm survives the actual statefile loader');
 is($state->($alarm),'interconnect_co','restored default uses the readable alarm without reinterpreting it');
 my $restored=$device->($temp)->{Readings};
 is_deeply({map { $_=>$restored->{$_} } qw(temperature humidity deviceTypeIds)},

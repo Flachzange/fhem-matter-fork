@@ -1,4 +1,4 @@
-# Functional reading conventions (V0.44; functional policy #91)
+# Functional reading conventions (functional policy #91; alarm name #114)
 
 These are public interface changes. The battery names follow FHEM's agreed
 battery convention; the other names combine established FHEM practice with
@@ -44,9 +44,13 @@ follow this policy, not merely battery fields.
 | `state` | DoorLock LockState | 0=not_fully_locked, 1=locked, 2=unlocked, 3=unlatched. Door contact is separate. |
 | `frequency` | ElectricalPowerMeasurement Frequency | Hz with exactly three decimal places, native mHz divided by 1000; 50000 becomes 50.000 and 50 becomes 0.050. Range 0..1000 Hz; zero is valid (0.000). |
 | `levelFrequency` | LevelControl CurrentFrequency | Native uint16 units; zero means unknown. The matching setter accepts 1..65535. |
-| `alarmExpressedState` | SmokeCOAlarm ExpressedState | normal / smoke_alarm / co_alarm / battery_alert / testing / hardware_fault / end_of_service / interconnect_smoke / interconnect_co (protocol values 0..8). |
+| `alarm` | SmokeCOAlarm ExpressedState | normal / smoke_alarm / co_alarm / battery_alert / testing / hardware_fault / end_of_service / interconnect_smoke / interconnect_co (protocol values 0..8). |
 | `airQuality` | AirQuality AirQuality | unknown / good / fair / moderate / poor / very_poor / extremely_poor (protocol values 0..6). |
 | `wcOperationalStatus` | WindowCovering OperationalStatus | Text retaining each two-bit field, e.g. global: opening / lift: opening / tilt: closing. Field values 0/1/2 mean stopped/opening/closing; reserved 3 is rejected. |
+
+The `alarm` name follows established FHEM alarm reading names; it retains
+all nine Matter `ExpressedState` values. It is not a cross-protocol value
+normalization.
 
 The covering `pct` setter accepts percent **open** and sends
 `(100 - pct) * 100` to Matter. Open/close commands retain their physical meaning;
