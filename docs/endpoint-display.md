@@ -29,7 +29,7 @@ source readings are absent. Invalid/null reports retain last-valid readings.
 
 | Device type IDs | Display source and format |
 | --- | --- |
-| Smoke CO Alarm 0x0076 | alarmExpressedState: normal, smoke_alarm, co_alarm, battery_alert, testing, hardware_fault, end_of_service, interconnect_smoke, interconnect_co. No locally synthesized alarm priority. |
+| Smoke CO Alarm 0x0076 | alarm: normal, smoke_alarm, co_alarm, battery_alert, testing, hardware_fault, end_of_service, interconnect_smoke, interconnect_co. No locally synthesized alarm priority. |
 | Water leak 0x0043 | Existing state: wet/dry. |
 | Rain 0x0044 | Existing state: rain/dry. |
 | Door lock 0x000A | state: not_fully_locked/locked/unlocked/unlatched. Door contact is a separate value. |
@@ -67,7 +67,7 @@ bitmap retains global/lift/tilt fields instead of discarding axis information. N
 
 | Default family | Result |
 | --- | --- |
-| Smoke/CO alarm | alarmExpressedState is decoded at ingestion and used directly; reading/event/display have the same text. |
+| Smoke/CO alarm | alarm is decoded at ingestion and used directly; reading/event/display have the same text. |
 | Air quality | airQuality is decoded at ingestion and used directly; concentration fallback still formats measurements with their reported units. |
 | Covering movement fallback | wcOperationalStatus is decoded at ingestion, retaining all three fields, and used directly when no current position is available. |
 | Locks, on/off, contacts, occupancy, leaks, rain | Functional state/contact/motion readings already carry the interpreted values. No display-only numeric conversion remains. |

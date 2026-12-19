@@ -8,6 +8,8 @@ installed CHANGED baseline for each additional update source, so its output is
 
 ## History
 
+- 2026-12-19  MATTERDevice V0.57 (#114): Rename the Smoke/CO functional reading and event from alarmExpressedState to alarm. Keep all nine Matter ExpressedState values, validation, reachability and default presentation unchanged apart from the source reading name. No alias, automatic migration or historical log rewrite. Review explicit reading references. MATTER remains V0.48.
+
 - 2026-12-08  MATTERDevice V0.56: Return undef explicitly after successful root lifecycle notification; avoid spurious NTFY return logs without changing availability or events. MATTER remains V0.48.
 
 - 2026-11-28  MATTERDevice V0.55: Use the English automatic structural endpoint group Matter Infrastructure. Keep existing custom group assignments; do not rewrite saved German group names. Align README, DE/EN commandref and grouping regressions. MATTER remains V0.48.

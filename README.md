@@ -199,9 +199,18 @@ values. On/off and binary-sensor state readings retain their existing values
 and events. Button displays show `last: short` (or the last other
 reported event), never an inferred actuator state. An explicit `stateFormat`
 always takes precedence, including after restoration; deleting it restores
-the default. Smoke/CO `alarmExpressedState`, qualitative `airQuality` and
+the default. Smoke/CO `alarm`, qualitative `airQuality` and
 the covering movement bitmap `wcOperationalStatus` are readable functional
 readings; their defaults use those same values without a separate enum lookup.
+The Smoke/CO reading is named `alarm` as of MATTERDevice V0.57 (#114),
+replacing `alarmExpressedState` without changing the reported Matter enum
+values. This is a breaking reading/event-name change: review explicit
+`stateFormat`, notify/DOIF, DbLog filters and historical queries. Existing
+saved readings and historical log data are not converted or deleted; the
+new reading needs a valid ExpressedState report (including via `getConfig`).
+After confirming the new reading, the obsolete saved reading can be removed
+manually; historical queries still use the old reading name for older data.
+No alias is published. Alarm value conventions of other FHEM modules may differ.
 Movement status retains global/lift/tilt fields in the existing reading.
 Missing data is `unknown`; a valid numeric measurement of zero remains zero. Offline
 or disabled endpoints retain their last values. Pure Aggregator/Bridged Node endpoints display current `online`/`offline`/`unknown`. Other structural/unknown types use

@@ -13,7 +13,7 @@ use Scalar::Util qw(blessed);
 our $init_done; # FHEM startup: statefile and attributes are not yet restored
 our $unicodeEncoding; # FHEM supports both unicode and legacy UTF-8 byte strings.
 
-my $MATTERDevice_version = "V0.56 08.12.2026";
+my $MATTERDevice_version = "V0.57 19.12.2026";
 
 # Globale Matter-Metadaten-IDs. Sie werden unabhängig von der clusterspezifischen
 # Attributdefinition verarbeitet. EventList (0xFFFA) wird für ältere
@@ -111,7 +111,7 @@ sub MATTERDevice_DefaultState {
     $kind //= 'state';
     return $value->('state') if $kind eq 'state' || ($hash->{endpoint_id} // 0) == 0;
     return 'unknown' if $kind eq 'unsupported';
-    return $value->('alarmExpressedState') if $kind eq 'alarm';
+    return $value->('alarm') if $kind eq 'alarm';
     if ($kind eq 'lock') {
         my $v = $value->('state');
         return $v =~ /\A(?:not_fully_locked|locked|unlocked|unlatched)\z/ ? $v : 'unknown';
@@ -459,7 +459,7 @@ my %MATTER_CLUSTERS = (
     0x005C => {
         name       => "SmokeCoAlarm",
         attributes => {
-            0x0000 => { name => "alarmExpressedState", is_reading => 1, value_range => [0, 8],
+            0x0000 => { name => "alarm", is_reading => 1, value_range => [0, 8],
                         transform => sub { (qw(normal smoke_alarm co_alarm battery_alert testing
                             hardware_fault end_of_service interconnect_smoke interconnect_co))[$_[0]] } },
             0x0001 => { name => "smokeState", is_reading => 1 },
@@ -3781,7 +3781,7 @@ Targets are not current positions.</li>
 <li>Thermostats show reported mode, measured temperature and the heating/cooling
 setpoints appropriate to that mode; auto shows both. Fans show reported
 fanMode and actual fanPct, never the requested percent as an actual value.</li>
-<li>Smoke/CO alarms use the already decoded <code>alarmExpressedState</code>
+<li>Smoke/CO alarms use the already decoded <code>alarm</code>
 reading (normal, smoke_alarm, co_alarm, battery_alert, testing, hardware_fault,
 end_of_service, interconnect_smoke, interconnect_co). Air-quality sensors use
 the already readable <code>airQuality</code> reading (unknown, good, fair, moderate,
@@ -4323,7 +4323,7 @@ Zielpositionen sind keine Istpositionen.</li>
 Heiz-/Kühlsollwerte, bei auto beide. Lüfter zeigen fanMode und gemeldetes
 fanPct; der angeforderte Soll-Prozentwert ersetzt keinen Istwert.</li>
 <li>Rauch-/CO-Melder verwenden das bereits übersetzte Reading
-<code>alarmExpressedState</code> (normal, smoke_alarm, co_alarm, battery_alert,
+<code>alarm</code> (normal, smoke_alarm, co_alarm, battery_alert,
 testing, hardware_fault, end_of_service, interconnect_smoke, interconnect_co).
 Luftqualität verwendet
 das bereits sprechende Reading <code>airQuality</code> (unknown, good, fair,

@@ -6534,7 +6534,7 @@ subtest 'Default source readings decode protocol states before publication' => s
     my $root = MATTERDevice_LookupRoot($io, 99400);
     my %ep = map { $_->{endpoint_id} => $_ } MATTERDevice_NodeChildren($root);
     my @sources = (
-        [1,92,0,'alarmExpressedState','normal'],
+        [1,92,0,'alarm','normal'],
         [2,91,0,'airQuality','fair'],
         [3,258,10,'wcOperationalStatus','global: opening / lift: opening / tilt: closing'],
     );
@@ -6548,6 +6548,14 @@ subtest 'Default source readings decode protocol states before publication' => s
         is(MATTERDevice_DefaultState($ep{$epid}),$expected,"$reading default uses the same value");
         ok(!exists $ep{$epid}{READINGS}{state},'no derived state reading is created');
     }
+    ok(!exists $ep{1}{READINGS}{alarmExpressedState},'initial snapshot publishes only alarm, not the old reading');
+    my @alarm_values = qw(normal smoke_alarm co_alarm battery_alert testing hardware_fault end_of_service interconnect_smoke interconnect_co);
+    for my $raw (0..$#alarm_values) {
+        $live->(1,92,0,$raw);
+        is(ReadingsVal($ep{1}{NAME},'alarm',''),$alarm_values[$raw],"alarm live enum $raw retains its Matter meaning");
+        is(MATTERDevice_DefaultState($ep{1}),$alarm_values[$raw],'alarm display uses the new functional reading');
+    }
+    ok(!exists $ep{1}{READINGS}{alarmExpressedState},'live reports do not publish an alias');
     is_deeply(\@sent,[],'automatic conversion sends no requests');
     my $timer_count = scalar @timers;
     # Each valid combination has an explicit global/lift/tilt interpretation.
@@ -6575,10 +6583,18 @@ subtest 'Default source readings decode protocol states before publication' => s
     # values cannot supersede a valid pending read; newer valid values do.
     is(MATTERDevice_Set($ep{1},$ep{1}{NAME},'getConfig'),undef,'explicit alarm read starts');
     my $id=$sent[-1]{message_id};
+    # A legacy saved reading is not copied, interpreted or silently deleted.
+    delete $ep{1}{READINGS}{alarm};
+    my $legacy = { VAL => 'normal', TIME => 'legacy-time' };
+    $ep{1}{READINGS}{alarmExpressedState} = $legacy;
+    is(MATTERDevice_DefaultState($ep{1}),'unknown','old saved reading is not interpreted as a fresh alarm');
     $live->(1,92,0,'co_alarm');
+    ok(!exists $ep{1}{READINGS}{alarm},'invalid report cannot create a new alarm from an obsolete saved reading');
     ok(!exists $io->{helper}{pending_config}{$id}{live_values}{'1/92/0'},'human-readable input is not accepted as a protocol enum');
     MATTER_ParseMessage($io,encode_json({message_id=>$id,result=>{'1/92/0'=>1}}));
-    is(ReadingsVal($ep{1}{NAME},'alarmExpressedState',''),'smoke_alarm','valid read remains applicable after invalid live data');
+    is(ReadingsVal($ep{1}{NAME},'alarm',''),'smoke_alarm','valid read remains applicable after invalid live data');
+    is_deeply($ep{1}{READINGS}{alarmExpressedState},{VAL=>'normal',TIME=>'legacy-time'},'getConfig neither updates nor deletes the obsolete saved reading');
+    is(MATTERDevice_DefaultState($ep{1}),'smoke_alarm','valid getConfig supplies the new alarm display');
     is(MATTERDevice_Set($ep{2},$ep{2}{NAME},'getConfig'),undef,'explicit air-quality read starts');
     $id=$sent[-1]{message_id};
     $live->(2,91,0,6);
