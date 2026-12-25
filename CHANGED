@@ -1,1 +1,6 @@
-2026-12-25  MATTER V0.49 / MATTERDevice V0.58 (#116): Fix request timestamps (Perl warning "Odd number of elements in anonymous hash"); updateFirmware again uses its 300-second timeout instead of 120 seconds.
+2026-12-25  MATTER V0.49 / MATTERDevice V0.58 on main; changes since V0.46.
+2026-12-25  BREAKING, check alarm automations (#114): Smoke/CO reading and event alarmExpressedState is now alarm; values unchanged, no alias or migration. Update notify, DOIF, stateFormat and DbLog filters.
+2026-12-25  CHANGED BEHAVIOR (#101): Renaming a root now also renames its endpoints to <root>_EP<id>; set renameWithRoot=0 on an endpoint to keep its name.
+2026-12-25  CHANGED: Automatic structural group is now Matter Infrastructure; saved group names are kept. Electrical frequency uses three decimals (V0.47).
+2026-12-25  NEW: Bridge endpoint hierarchy and availability (#103), readable deviceTypes, Thread neighbor names and links (#106, #108), compact detail tables (#110), separate module versions in FVERSION (#99).
+2026-12-25  FIXED (#116): updateFirmware uses its 300-second timeout again; Perl warning "Odd number of elements in anonymous hash" removed.
