@@ -7,6 +7,7 @@ use JSON qw(encode_json decode_json);
 use HTTP::Tiny;
 use File::Temp qw(tempdir);
 use File::Path qw(make_path);
+use File::Copy qw(copy);
 use Cwd qw(abs_path);
 use IO::Socket::INET;
 use IO::Select;
@@ -30,7 +31,9 @@ for my $source (glob("$core/fhem/FHEM/*")) {
     symlink $source, "$runtime/FHEM/$file" or die "symlink $file: $!";
 }
 symlink "$core/fhem/$_", "$runtime/$_" or die "symlink $_: $!" for qw(lib www);
-symlink "$project/FHEM/$_", "$runtime/FHEM/$_" or die "symlink $_: $!" for qw(97_MATTER.pm 97_MATTERDevice.pm);
+# Private copies also allow testing an independent module update/reload without
+# editing the checkout or changing the module loaded for the other device type.
+copy("$project/FHEM/$_", "$runtime/FHEM/$_") or die "copy $_: $!" for qw(97_MATTER.pm 97_MATTERDevice.pm);
 my $reserve = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 1) or die $!;
 my $port = $reserve->sockport;
 close $reserve;
@@ -84,10 +87,14 @@ my $literal = sub { my $s = encode_json($_[0]); $s =~ s/([\\'])/\\$1/g; return "
 my $device = sub { return decode_json($cmd->("jsonlist2 $_[0]"))->{Results}[0]; };
 my $state = sub { return $device->($_[0])->{Internals}{STATE}; };
 is($cmd->('define io MATTER 127.0.0.1 9; attr io disable 1'), '', 'local synthetic IO is defined without an external server');
+like($device->('io')->{Internals}{FVERSION}, qr/^V\d+\.\d+ \d{2}\.\d{2}\.\d{4}$/,
+    'IO exposes its module version through the actual core');
+ok(!exists $device->('io')->{Internals}{VERSION}, 'IO has no competing VERSION internal');
 
 # Every currently named type is explicitly represented, including those with
 # only a type label and no functional parser. Values go through real parsers.
 my @cases = (
+    [0x000E, {}, 'online'],
     [0x0076, {'92/0' => 5}, 'hardware_fault'],
     [0x0043, {'69/0' => JSON::true}, 'wet'],
     [0x0044, {'69/0' => JSON::false}, 'dry'],
@@ -106,7 +113,7 @@ my @cases = (
     [0x0307, {'1029/0' => 4800}, '48 %'],
     [0x0305, {'1027/0' => 1013}, '1013 hPa'],
     [0x0106, {'1024/0' => 30001}, '1000 lx'],
-    (map { [$_, {}, 'unknown'] } (0x0306,0x000E,0x0013,0x0016,0x0011,0x0012,0x0014,0xFFF0)),
+    (map { [$_, {}, 'unknown'] } (0x0306,0x0013,0x0016,0x0011,0x0012,0x0014,0xFFF0)),
 );
 open my $source_fh, '<', 'FHEM/97_MATTERDevice.pm' or die $!;
 my $source = do { local $/; <$source_fh> };
@@ -132,7 +139,20 @@ for my $case (@cases) {
     is($state->($name_for{$type}), $expected, sprintf '0x%04X: default after actual reading/notification path', $type);
     ok(!exists $device->($name_for{$type})->{Attributes}{stateFormat}, 'no stateFormat attribute is generated');
 }
+for my $row ([0x0011,'Power Source'],[0x0012,'OTA Requestor'],[0x0014,'OTA Provider']) {
+    my ($type,$label)=@$row;
+    my $d=$device->($name_for{$type});
+    is($d->{Readings}{deviceTypes}{Value},$label,'actual Descriptor report exposes utility name');
+    is($d->{Attributes}{group},'Matter Infrastructure','utility name retains structural grouping');
+}
+$perl->('MATTERDevice_ProcessAttributeValue($defs{MATTER_Display},29,0,[{deviceType=>18},{deviceType=>22}])');
+is($device->('MATTER_Display')->{Readings}{deviceTypes}{Value},'OTA Requestor, Root node','root labels include OTA Requestor alongside Root node');
 is($state->('MATTER_Display'), 'online', 'root keeps its native state');
+my $device_version = $device->('MATTER_Display')->{Internals}{FVERSION};
+like($device_version, qr/^V\d+\.\d+ \d{2}\.\d{2}\.\d{4}$/, 'autocreated root exposes the Device module version');
+for my $name (values %name_for) {
+    is($device->($name)->{Internals}{FVERSION}, $device_version, 'autocreated endpoint uses the root module version');
+}
 my $report = sub {
     my ($type,$path,$value) = @_;
     my $event = {event=>'attribute_updated',data=>[98900,"$ep_for{$type}/$path",$value]};
@@ -208,7 +228,7 @@ close $poll;
 # a valid reading or refresh its timestamp. Readings and display share the text API.
 for my $row (
     [0x000A,'257/0','state',[qw(not_fully_locked locked unlocked unlatched)]],
-    [0x0076,'92/0','alarmExpressedState',[qw(normal smoke_alarm co_alarm battery_alert testing hardware_fault end_of_service interconnect_smoke interconnect_co)]],
+    [0x0076,'92/0','alarm',[qw(normal smoke_alarm co_alarm battery_alert testing hardware_fault end_of_service interconnect_smoke interconnect_co)]],
     [0x002C,'91/0','airQuality',[qw(unknown good fair moderate poor very_poor extremely_poor)]],
 ) {
     my ($type,$path,$reading,$values)=@$row;
@@ -248,10 +268,11 @@ for my $bad (12,48,63,64,undef,'opening') {
     is_deeply($device->($cover)->{Readings}{wcOperationalStatus},$before,'invalid/reserved bitmap fields preserve the last reading');
 }
 my $alarm=$name_for{0x0076};
-$cmd->("attr $alarm stateFormat alarmExpressedState");
+ok(!exists $device->($alarm)->{Readings}{alarmExpressedState},'no obsolete alarm alias is created by snapshot or live reports');
+$cmd->("attr $alarm stateFormat alarm");
 $report->(0x0076,'92/0',2);
 is($state->($alarm),'co_alarm','a plain reading stateFormat gets the same human-readable alarm');
-$cmd->("attr $alarm stateFormat { 'alarm: ' . ReadingsVal(\$name,q(alarmExpressedState),q(?)) }");
+$cmd->("attr $alarm stateFormat { 'alarm: ' . ReadingsVal(\$name,q(alarm),q(?)) }");
 $report->(0x0076,'92/0',0);
 is($state->($alarm),'alarm: normal','Perl stateFormat observes converted reading values');
 $cmd->("deleteattr $alarm stateFormat");
@@ -259,7 +280,7 @@ is($state->($alarm),'normal','default returns to the same readable source');
 $cmd->("define alarmObserved notify $alarm:.* { push \@{\$defs{$alarm}{test_events}}, [\$EVENT,\$defs{$alarm}{STATE}] }");
 $report->(0x0076,'92/0',8);
 my $alarm_event=decode_json($perl->('JSON->new->ascii->encode($defs{' . $alarm . '}{test_events})'));
-is_deeply($alarm_event,[['alarmExpressedState: interconnect_co','interconnect_co']], 'notify sees identical readable alarm reading and display');
+is_deeply($alarm_event,[['alarm: interconnect_co','interconnect_co']], 'notify sees identical readable alarm reading and display');
 # HVAC: no assumption that a setpoint is actual temperature or actual fan speed.
 my $thermo=$name_for{0x0301};
 for my $row ([3,'cool; measured: 21 °C; cool: unknown'],[1,'auto; measured: 21 °C; heat: 22 °C; cool: unknown'],[0,'off; measured: 21 °C']) {
@@ -282,6 +303,12 @@ $report->(0x002C,'91/0',0);
 is($state->($air),'unknown','reported qualitative unknown is not replaced by an invented numerical rating');
 # Electrical source priority, including valid zero and fallback to energy.
 my $electric=$name_for{0x0510};
+for my $case ([50000,'50.000'], [49987,'49.987'], [50,'0.050'], [0,'0.000']) {
+    $report->(0x0510,'144/14',$case->[0]);
+    is($device->($electric)->{Readings}{frequency}{Value},$case->[1],
+        "actual FHEM reading retains three decimal places for $case->[0] mHz");
+}
+is($state->($electric),'123.45 W','frequency formatting preserves the electrical default display');
 $report->(0x0510,'145/1',{energy=>1_000_000});
 is($state->($electric),'123.45 W','power stays primary despite a later energy report');
 $report->(0x0510,'144/8',0);
@@ -293,6 +320,7 @@ is($state->($electric),'2.5 kWh','energy fallback uses the existing scaling');
 # actuator/alarm with an ancillary measurement.
 my $plug=$name_for{0x010A};
 $report->(0x010A,'29/0',[{deviceType=>0x0510},{deviceType=>0x0013},{deviceType=>0x010A}]);
+$report->(0x010A,'57/17',JSON::true);
 $report->(0x010A,'144/8',75000);
 is($state->($plug),'on','plug plus electrical sensor stays an actuator');
 $report->(0x0076,'29/0',[{deviceType=>0x0302},{deviceType=>0x0076}]);
@@ -391,7 +419,10 @@ is($state->($temp),'15.5 °C / 48 %','offline reports cannot change the display'
 $perl->('MATTER_Close($defs{io})');
 is($state->($temp),'15.5 °C / 48 %','IO loss preserves endpoint display');
 is($state->('MATTER_Display'),'unknown','IO loss changes only root reachability');
-$perl->('DoTrigger(q(global),q(REREADCFG))');
+$perl->('readingsSingleUpdate($defs{MATTER_Display},q(state),q(online),0)');
+unlike($perl->('DoTrigger(q(global),q(REREADCFG))'), qr/\bMATTER_Display:unknown\b/,
+       'REREADCFG does not leak the new root state as a NotifyFn return');
+is($state->('MATTER_Display'),'unknown','REREADCFG still invalidates restored root status');
 is($state->($temp),'15.5 °C / 48 %','REREADCFG restores presentation from persisted data');
 # A second IO with the same node ID stays isolated.
 $cmd->('define ioOther MATTER 127.0.0.1 9; attr ioOther disable 1');
@@ -414,9 +445,12 @@ open $saved_cfg, '>', "$runtime/fhem.cfg" or die $!;
 print {$saved_cfg} $config;
 close $saved_cfg;
 is($cmd->('rereadcfg'),'','actual rereadcfg runs the loader');
+is($device->('io')->{Internals}{FVERSION}, $device->('ioOther')->{Internals}{FVERSION},
+    'both IO versions are restored from the loaded module');
+is($device->($temp)->{Internals}{FVERSION}, $device_version, 'Device version is restored without server contact');
 is($state->($humid),'restored 48','startup evaluates the configured override from restored readings');
 is($state->($temp),'15.5 °C / 48 %','saved readings/types restore the default without a server report');
-is($device->($alarm)->{Readings}{alarmExpressedState}{Value},'interconnect_co','readable alarm survives the actual statefile loader');
+is($device->($alarm)->{Readings}{alarm}{Value},'interconnect_co','readable alarm survives the actual statefile loader');
 is($state->($alarm),'interconnect_co','restored default uses the readable alarm without reinterpreting it');
 my $restored=$device->($temp)->{Readings};
 is_deeply({map { $_=>$restored->{$_} } qw(temperature humidity deviceTypeIds)},
@@ -439,6 +473,266 @@ is_deeply([map {$device->($mixed)->{Readings}{$_}{Value}} qw(brightness level pc
     [1000,127,50],'restored provenance keeps report quantities distinct');
 $mapped_report->(2,258,8,99);
 is($state->($blind),'lift: 65.43 %','fine position priority survives restore');
+
+# Root rename uses actual CommandRename/RenameFn, native events and persistence.
+is($cmd->('define renameIO MATTER 127.0.0.1 9; attr renameIO disable 1'), '', 'second rename IO defined');
+my $rename_snapshot = {node_id=>99010,name=>'RenameFixture',available=>JSON::true,
+    attributes=>{map { ("$_/6/0"=>JSON::false, "$_/6/65529"=>[0,1,2]) } 1..5}};
+$perl->('MATTER_ProcessNode($defs{io}, ' . $literal->($rename_snapshot) . ')');
+my $rename_other = {%$rename_snapshot, name=>'OtherRenameIO'};
+$perl->('MATTER_ProcessNode($defs{renameIO}, ' . $literal->($rename_other) . ')');
+is($cmd->('define MATTER_RenameFixture_Extra dummy'), '', 'similarly named unrelated device defined');
+is($cmd->('attr MATTER_RenameFixture_EP2 disable 1; attr MATTER_RenameFixture_EP2 alias fixed-display; attr MATTER_RenameFixture_EP3 renameWithRoot 0'),
+    '', 'disabled and protected endpoints configured');
+like($cmd->('attr MATTER_RenameFixture renameWithRoot 0'), qr/only supported on endpoints/, 'root rejects endpoint rename policy');
+like($cmd->('attr MATTER_RenameFixture_EP1 renameWithRoot 2'), qr/must be 0 or 1/, 'invalid rename policy rejected');
+is($cmd->('rename MATTER_RenameFixture_EP4 CustomRenameEndpoint; rename MATTER_RenameFixture_EP5 RenameAfter_EP5'),
+    '', 'direct endpoint rename works without changing siblings');
+ok($device->('MATTER_RenameFixture_EP1'), 'direct rename retains sibling name');
+ok(!exists $device->('CustomRenameEndpoint')->{Attributes}{renameWithRoot}, 'manual rename never implicitly protects an endpoint');
+my %rename_before = map { $_=>$device->($_) }
+    qw(MATTER_RenameFixture MATTER_RenameFixture_EP1 MATTER_RenameFixture_EP2 MATTER_RenameFixture_EP3 CustomRenameEndpoint RenameAfter_EP5);
+$cmd->('define renameEvents notify global:RENAMED.* { push @{$defs{io}{test_renames}}, $EVENT }');
+is($cmd->('rename MATTER_RenameFixture RenameAfter'), '', 'normal root rename carries endpoints through native callbacks');
+my %rename_names = (
+    MATTER_RenameFixture=>'RenameAfter', MATTER_RenameFixture_EP1=>'RenameAfter_EP1',
+    MATTER_RenameFixture_EP2=>'RenameAfter_EP2', MATTER_RenameFixture_EP3=>'MATTER_RenameFixture_EP3',
+    CustomRenameEndpoint=>'RenameAfter_EP4', RenameAfter_EP5=>'RenameAfter_EP5',
+);
+for my $old (sort keys %rename_names) {
+    my $new = $rename_names{$old};
+    my $after = $device->($new);
+    is($after->{Internals}{FUUID}, $rename_before{$old}{Internals}{FUUID}, 'rename preserves FUUID');
+    is($after->{Internals}{DEF}, $rename_before{$old}{Internals}{DEF}, 'rename preserves Matter DEF');
+    is_deeply($after->{Attributes}, $rename_before{$old}{Attributes}, 'rename preserves all endpoint/root attributes');
+    for my $reading (grep { $_ ne 'associatedWith' } keys %{$rename_before{$old}{Readings}}) {
+        is_deeply($after->{Readings}{$reading}, $rename_before{$old}{Readings}{$reading}, 'rename preserves reading values and timestamps');
+    }
+    next if $new eq 'RenameAfter';
+    is($after->{Readings}{associatedWith}{Value}, 'RenameAfter', 'native root association follows rename, including protected endpoint');
+    is($perl->('$defs{' . $new . '}{device}'), 'RenameAfter', 'display parent cache follows immediately, including protected endpoint');
+}
+is($perl->('JSON::encode_json($defs{io}{test_renames})'),
+    encode_json(['RENAMED MATTER_RenameFixture_EP1 RenameAfter_EP1',
+                 'RENAMED MATTER_RenameFixture_EP2 RenameAfter_EP2',
+                 'RENAMED CustomRenameEndpoint RenameAfter_EP4',
+                 'RENAMED MATTER_RenameFixture RenameAfter']),
+    'native endpoint events occur once each, before the root RENAMED event');
+ok($device->('MATTER_OtherRenameIO_EP1') && $device->('MATTER_RenameFixture_Extra'), 'same-ID other IO and similar prefix stay unchanged');
+$perl->('MATTER_ProcessNode($defs{io}, ' . $literal->($rename_snapshot) . ')');
+is($device->('RenameAfter')->{Internals}{FUUID}, $rename_before{MATTER_RenameFixture}{Internals}{FUUID}, 'old server label cannot recreate renamed root');
+is($device->('RenameAfter_EP1')->{Internals}{FUUID}, $rename_before{MATTER_RenameFixture_EP1}{Internals}{FUUID}, 'discovery reuses renamed endpoint');
+my $rename_report = {event=>'attribute_updated',data=>[99010,'1/6/0',JSON::true]};
+$perl->('MATTER_ParseMessage($defs{io}, JSON::encode_json(' . $literal->($rename_report) . '))');
+is($state->('RenameAfter_EP1'), 'on', 'live report routes after automatic endpoint rename');
+is($state->('MATTER_OtherRenameIO_EP1'), 'off', 'live report stays on original IO');
+$perl->('MATTERDevice_GetOrCreateChild($defs{RenameAfter},6)');
+ok($device->('RenameAfter_EP6'), 'new endpoint uses current root name');
+is($cmd->('rename MATTER_RenameFixture_EP3 ProtectedManual; attr ProtectedManual renameWithRoot 1'), '', 'protected endpoint still allows direct rename');
+ok($device->('ProtectedManual'), 'setting rename policy does not rename immediately');
+is($cmd->('attr ProtectedManual renameWithRoot 0; deleteattr ProtectedManual renameWithRoot'), '', 'deleting policy restores default without renaming');
+ok($device->('ProtectedManual'), 'deleting policy does not rename immediately');
+is($cmd->('rename RenameAfter RenameAgain'), '', 'later root rename includes formerly protected endpoint');
+ok($device->('RenameAgain_EP3'), 'deleted protection takes effect on next root rename');
+
+# Preflight the complete plan: a collision on EP2 must also leave EP1 unchanged.
+is($cmd->('define RenameConflict_EP2 dummy; rename RenameAgain RenameConflict'), '', 'root rename succeeds even when endpoint target is occupied');
+ok($device->('RenameConflict') && $device->('RenameAgain_EP1') && $device->('RenameAgain_EP2'), 'all endpoint names remain unchanged on preflight conflict');
+is($device->('RenameConflict_EP2')->{Internals}{TYPE}, 'dummy', 'target collision never overwrites another device');
+is($device->('RenameAgain_EP1')->{Readings}{associatedWith}{Value}, 'RenameConflict', 'root association stays correct despite name conflict');
+open my $rename_log, '<', "$runtime/fhem.log" or die $!;
+my $rename_log_text = do { local $/; <$rename_log> };
+close $rename_log;
+like($rename_log_text, qr/endpoints unchanged: target RenameConflict_EP2/, 'conflict is reported with its target name in actual log');
+is($cmd->('delete RenameConflict_EP2; attr RenameAgain_EP3 renameWithRoot 0; rename RenameConflict RenameSaved'), '', 'next rename works after conflict removal');
+like($cmd->('save; rereadcfg'), qr/^Wrote configuration to /, 'renamed configuration is saved and actually reloaded');
+is($device->('RenameSaved_EP1')->{Internals}{FUUID}, $rename_before{MATTER_RenameFixture_EP1}{Internals}{FUUID}, 'saved renamed endpoint retains identity');
+is($device->('RenameAgain_EP3')->{Attributes}{renameWithRoot}, 0, 'protection survives save/rereadcfg');
+$perl->('MATTER_ProcessNode($defs{io}, ' . $literal->($rename_snapshot) . ')');
+ok($device->('RenameSaved_EP1') && $device->('RenameAgain_EP3'), 'discovery after reload preserves automatic and protected names');
+is($perl->('scalar grep { ($_->{TYPE}//q()) eq q(MATTERDevice) && ($_->{node_id}//0)==99010 } values %defs'),
+    13, 'reload and discovery create no duplicate roots or endpoints on either IO');
+$cmd->('delete renameEvents');
+
+is($cmd->('define DuplicateRenameEndpoint MATTERDevice 99010 1; attr DuplicateRenameEndpoint IODev io; rename RenameSaved RenameDuplicate'),
+    '', 'duplicate endpoint identity produces a duplicate planned target');
+ok($device->('RenameSaved_EP1') && $device->('RenameSaved_EP4'), 'duplicate target aborts the complete endpoint plan');
+is($cmd->('delete DuplicateRenameEndpoint; rename RenameDuplicate RenameSaved'), '', 'identical existing endpoint target is accepted after duplicate removal');
+
+# Native RENAMED notifies may remove/reassign the next planned endpoint.
+is($cmd->('define renameMutation notify global:RENAMED.RenameSaved_EP1.RenameInterrupted_EP1 delete RenameSaved_EP2;; define RenameSaved_EP2 dummy'),
+    '', 'native notification can replace a later endpoint between renames');
+is($cmd->('rename RenameSaved RenameInterrupted'), '', 'root rename completes despite a reentrant endpoint replacement');
+is($device->('RenameSaved_EP2')->{Internals}{TYPE}, 'dummy', 'rename never adopts the replacement at the former endpoint name');
+ok($device->('RenameInterrupted_EP1') && $device->('RenameSaved_EP4'), 'sequence stops after ownership changes without renaming further endpoints');
+$cmd->('delete renameMutation');
+
+# Bridge hierarchy through real reading/event, FHEMWEB, native rename and loader paths.
+my $bridge_snapshot={node_id=>99501,name=>'BridgeCore',available=>JSON::true,attributes=>{
+    '0/29/3'=>[1,10,11], '1/29/0'=>[{deviceType=>14}], '1/29/3'=>[10,11],
+    '10/29/0'=>[{deviceType=>19}], '10/29/3'=>[11], '10/57/17'=>JSON::true,
+    '11/29/0'=>[{deviceType=>266}], '11/6/0'=>JSON::true}};
+$perl->('MATTER_ProcessNode($defs{io},'.$literal->($bridge_snapshot).')');
+my $bridge_live=sub {my ($path,$v)=@_;$perl->('MATTERDevice_ProcessMessage($defs{MATTER_BridgeCore},'.$literal->(
+    {event=>'attribute_updated',data=>[99501,$path,$v]}).')');};
+is($state->('MATTER_BridgeCore_EP1'),'online','actual core displays aggregator online');
+is($state->('MATTER_BridgeCore_EP10'),'online','actual core displays bridged device online');
+is($state->('MATTER_BridgeCore_EP11'),'on','actual core displays functional state');
+is($device->('MATTER_BridgeCore_EP11')->{Internals}{parentEndpoint},10,'actual core exposes numeric parent');
+is($device->('MATTER_BridgeCore_EP10')->{Readings}{deviceTypes}{Value},'Bridged node','actual core exposes readable role');
+like($cmd->('list MATTER_BridgeCore_EP11'),qr/MATTER_BridgeCore_EP10/,'parent association visible in native device listing');
+is($perl->('join(q(,),getPawList(q(MATTER_BridgeCore_EP11)))'),
+    'MATTER_BridgeCore,MATTER_BridgeCore_EP10','real core navigation resolves root and immediate parent');
+$bridge_live->('10/57/17',JSON::false);
+is($state->('MATTER_BridgeCore_EP10'),'offline','live reachability updates infrastructure display');
+is($device->('MATTER_BridgeCore_EP11')->{Readings}{available}{Value},'false','functional availability follows bridged device');
+my $bridge_state_before=$device->('MATTER_BridgeCore_EP11')->{Readings}{state};
+$bridge_live->('11/6/0',JSON::false);
+is_deeply($device->('MATTER_BridgeCore_EP11')->{Readings}{state},$bridge_state_before,'offline state/timestamp preserved with real core');
+$cmd->('attr MATTER_BridgeCore_EP10 stateFormat custom');
+$bridge_live->('10/57/17',JSON::true);
+is($state->('MATTER_BridgeCore_EP10'),'custom','infrastructure user format respected');
+$cmd->('deleteattr MATTER_BridgeCore_EP10 stateFormat');
+is($state->('MATTER_BridgeCore_EP10'),'online','deleting format restores infrastructure default');
+$cmd->('rename MATTER_BridgeCore_EP10 BridgeContainer');
+is($perl->('join(q(,),getPawList(q(MATTER_BridgeCore_EP11)))'),
+    'MATTER_BridgeCore,BridgeContainer','real native parent rename updates navigation');
+like($cmd->('save; rereadcfg'),qr/^Wrote configuration to /,'bridge fixture actually saved and reloaded');
+is($state->('BridgeContainer'),'unknown','restored availability cannot imply bridged online');
+$perl->('MATTER_ProcessNode($defs{io},'.$literal->($bridge_snapshot).')');
+is($device->('MATTER_BridgeCore_EP11')->{Internals}{parentEndpoint},10,'reported hierarchy rebuilt after loader');
+$bridge_live->('10/29/3',[]);
+is($device->('MATTER_BridgeCore_EP11')->{Readings}{associatedWith}{Value},'MATTER_BridgeCore MATTER_BridgeCore_EP1',
+    'persisted parent ownership removes old renamed link after restart');
+$bridge_live->('10/29/3',[11]);
+is($perl->('join(q(,),getPawList(q(MATTER_BridgeCore_EP11)))'),
+    'MATTER_BridgeCore,BridgeContainer','reparenting restores actual native navigation');
+
+# Thread names and parent marking through real FHEM reading events/lifecycle.
+my $thread_rows = [{'0' => '0x0200000000000106', '2' => 0x0400, '6' => -75, '13' => JSON::false},
+    {'0' => '18446744073709551615', '2' => 0x0800, '6' => -30, '13' => JSON::false}];
+my $thread_net = '0x1122334455667788';
+for my $pair ([99601, 'ThreadCore'], [99602, 'ThreadPeer']) {
+    $perl->('MATTER_ProcessNode($defs{io},'.$literal->({node_id => $pair->[0], name => $pair->[1],
+        available => JSON::true, attributes => {}}).')');
+    is($cmd->("attr MATTER_$pair->[1] diagnostics 1"), '', 'real core accepts root diagnostics opt-in');
+}
+my $thread_report = sub {
+    my ($node, $attrs) = @_;
+    $perl->('MATTERDevice_ProcessMessage($defs{'.($node == 99601 ? 'MATTER_ThreadCore' : 'MATTER_ThreadPeer').'},'.
+        $literal->({node_id => $node, attributes => $attrs}).')');
+};
+my $thread_list = sub {$device->('MATTER_ThreadCore')->{Readings}{threadNeighborList}{Value}};
+my $thread_page = sub {
+    my $response = $http->get("$base?detail=MATTER_ThreadCore");
+    die "Thread detail request failed" unless $response->{success};
+    return ($response->{headers}{'content-encoding'} // '') eq 'gzip' ? memGunzip($response->{content}) : $response->{content};
+};
+unlike($thread_page->(), qr/<span class="mkTitle">Thread neighbors<\/span>/,
+    'actual FHEMWEB hides empty Thread table before reports arrive');
+
+$thread_report->(99601, {'0/53/1' => 2, '0/53/4' => $thread_net, '0/53/64' => 0x0401, '0/53/7' => $thread_rows});
+like($thread_list->(), qr/0200000000000106 \(parent, -75 dBm\)/, 'real core marks weaker neighbor as parent from Rloc16');
+$thread_report->(99602, {'0/53/4' => $thread_net, '0/51/0' => [{'1' => 1, '7' => 4, '4' => 'AgAAAAAAAQY='}]});
+like($thread_list->(), qr/MATTER_ThreadPeer \(parent, -75 dBm\)/, 'real core resolves late base64 identity');
+my $before_thread_page = $device->('MATTER_ThreadCore')->{Readings};
+my $thread_html = $thread_page->();
+like($thread_html, qr/<span class="mkTitle">Thread neighbors<\/span>/, 'actual FHEMWEB displays the opt-in Thread table');
+like($thread_html, qr/<a href="\?detail=MATTER%5FThreadPeer">MATTER_ThreadPeer<\/a>/,
+    'actual FHEMWEB links known root from the neighbor table');
+my $peer_link_page = $http->get("$base?detail=MATTER%5FThreadPeer");
+ok($peer_link_page->{success}, 'browser can follow the percent-encoded neighbor link');
+my $peer_link_html = ($peer_link_page->{headers}{'content-encoding'} // '') eq 'gzip'
+    ? memGunzip($peer_link_page->{content}) : $peer_link_page->{content};
+like($peer_link_html, qr/data-name="MATTER_ThreadPeer">NAME/, 'neighbor link opens the intended existing root');
+
+
+like($thread_html, qr/<td>parent<\/td><td>-75 dBm<\/td>/, 'actual FHEMWEB shows parent and signal');
+like($thread_html, qr/<td>ffffffffffffffff<\/td>/, 'actual FHEMWEB renders an unknown neighbor without link');
+is_deeply($device->('MATTER_ThreadCore')->{Readings}, $before_thread_page, 'GET detail does not write HTML or advance readings');
+$thread_report->(99601, {'1/6/0' => JSON::true});
+like($thread_page->(), qr/<span class="mkTitle">Matter endpoints<\/span>/,
+    'endpoint navigation coexists with the Thread table');
+
+$cmd->('attr MATTER_ThreadCore diagnostics 0');
+unlike($thread_page->(), qr/<span class="mkTitle">Thread neighbors<\/span>/,
+    'actual FHEMWEB removes the table after diagnostics=0');
+is($thread_list->(), $before_thread_page->{threadNeighborList}{Value}, 'diagnostics=0 retains the plain diagnostic reading');
+like($thread_page->(), qr/<span class="mkTitle">Matter endpoints<\/span>/,
+    'diagnostics=0 preserves the existing endpoint table');
+
+$cmd->('attr MATTER_ThreadCore diagnostics 1');
+unlike($thread_page->(), qr/<span class="mkTitle">Thread neighbors<\/span>/,
+    're-enabling alone cannot render old saved readings as a topology');
+$thread_report->(99601, {'0/53/1' => 2, '0/53/4' => $thread_net, '0/53/64' => 0x0401, '0/53/7' => $thread_rows});
+
+is($cmd->('rename MATTER_ThreadPeer ThreadPeerRenamed'), '', 'real core renames peer');
+like($thread_list->(), qr/ThreadPeerRenamed \(parent, -75 dBm\)/, 'real RenameFn updates dependent presentation');
+like($thread_page->(), qr/<a href="\?detail=ThreadPeerRenamed">ThreadPeerRenamed<\/a>/,
+    'actual FHEMWEB link follows native root rename');
+
+is($cmd->('modify ThreadPeerRenamed 99603'), '', 'real core reuses peer hash for another Matter identity');
+unlike($thread_list->(), qr/ThreadPeerRenamed/, 'real modify revokes identity despite saved diagnostic readings');
+is($cmd->('modify ThreadPeerRenamed 99602'), '', 'real core restores peer definition');
+$perl->('MATTERDevice_ProcessMessage($defs{ThreadPeerRenamed},'.$literal->({node_id => 99602,
+    available => JSON::true, attributes => {'0/53/4' => $thread_net, '0/53/63' => '0x0200000000000106'}}).')');
+like($thread_list->(), qr/ThreadPeerRenamed/, 'fresh server metadata restores the mapping after modify');
+is($cmd->('delete ThreadPeerRenamed'), '', 'real core deletes peer');
+like($thread_list->(), qr/0200000000000106 \(parent,/, 'real delete immediately removes obsolete name');
+like($cmd->('save; rereadcfg'), qr/^Wrote configuration to /, 'real loader persists diagnostic readings');
+my $restored_thread_list = $thread_list->();
+$thread_report->(99601, {'0/53/1' => 5});
+is($thread_list->(), $restored_thread_list, 'restored public readings cannot authorize new topology updates');
+$perl->('MATTERDevice_UpdateAvailability($defs{MATTER_ThreadCore},1)');
+$thread_report->(99601, {'0/53/7' => $thread_rows});
+unlike($thread_list->(), qr/\(parent,/, 'after restart, old role/Rloc16 are not reused to infer parent');
+$thread_report->(99601, {'0/53/1' => 2, '0/53/64' => 0x0401});
+like($thread_list->(), qr/\(parent,/, 'fresh role and Rloc16 rebuild parent after restart');
+
+# Independent source changes go through actual CommandReload and CommandModify.
+is($cmd->('define versionRoot MATTERDevice 99100; attr versionRoot IODev io; define versionEndpoint MATTERDevice 99100 1; attr versionEndpoint IODev io'),
+    '', 'offline root and endpoint can be defined manually');
+my @version_devices = qw(io versionRoot versionEndpoint);
+my $io_version = $device->('io')->{Internals}{FVERSION};
+my %before_versions = map { $_ => $device->($_) } @version_devices;
+my $change_version = sub {
+    my ($file, $declaration, $new_version) = @_;
+    open my $fh, '<', "$runtime/FHEM/$file" or die $!;
+    my $code = do { local $/; <$fh> };
+    close $fh;
+    my $replaced = $code =~ s/(my \$\Q$declaration\E = ")[^"]+/$1$new_version/;
+    is($replaced, 1, "$file has its own version declaration");
+    open $fh, '>', "$runtime/FHEM/$file" or die $!;
+    print {$fh} $code;
+    close $fh;
+    is($cmd->("reload $file"), '', "$file reloads through actual FHEM core");
+};
+$change_version->('97_MATTERDevice.pm', 'MATTERDevice_version', 'V999.1 01.01.2099');
+is($device->('io')->{Internals}{FVERSION}, $io_version, 'Device-only update preserves IO version');
+for my $name (qw(versionRoot versionEndpoint MATTER_Display)) {
+    is($device->($name)->{Internals}{FVERSION}, 'V999.1 01.01.2099', 'Device reload updates existing root/endpoint versions');
+}
+# VERSION was runtime-only in the old IO module. Reload replaces its display;
+# it does not change any saved readings or device configuration.
+$perl->('$defs{io}{VERSION} = q(old-runtime-version)');
+$change_version->('97_MATTER.pm', 'MATTER_version', 'V999.2 02.01.2099');
+is($device->('io')->{Internals}{FVERSION}, 'V999.2 02.01.2099', 'IO reload updates its existing version');
+ok(!exists $device->('io')->{Internals}{VERSION}, 'IO reload removes the superseded runtime display');
+is($device->('versionRoot')->{Internals}{FVERSION}, 'V999.1 01.01.2099', 'IO-only update preserves Device version');
+for my $name (@version_devices) {
+    my $after = $device->($name);
+    is($after->{Internals}{FUUID}, $before_versions{$name}{Internals}{FUUID}, 'reload preserves device identity');
+    is_deeply($after->{Readings}, $before_versions{$name}{Readings}, 'version reload preserves readings and timestamps');
+    is_deeply($after->{Attributes}, $before_versions{$name}{Attributes}, 'version reload preserves configuration');
+    ok(!exists $after->{Readings}{FVERSION} && !exists $after->{Readings}{VERSION}, 'module version adds no reading');
+}
+is($cmd->('modify versionRoot 99100; modify versionEndpoint 99100 1'), '', 'unchanged definitions remain valid');
+is($device->('versionRoot')->{Internals}{FVERSION}, 'V999.1 01.01.2099', 'root redefine keeps the loaded Device version');
+is($device->('versionEndpoint')->{Internals}{FVERSION}, 'V999.1 01.01.2099', 'endpoint redefine keeps the loaded Device version');
+is($cmd->('define versionIO MATTER 127.0.0.1 9; attr versionIO disable 1'), '', 'IO can be created after reload');
+is($device->('versionIO')->{Internals}{FVERSION}, 'V999.2 02.01.2099', 'new IO uses the independently updated version');
+is($cmd->('modify versionIO 127.0.0.1 9'), '', 'IO definition can be confirmed');
+is($device->('versionIO')->{Internals}{FVERSION}, 'V999.2 02.01.2099', 'IO redefine keeps the loaded IO version');
 
 sub decode_utf8_content { return Encode::decode('UTF-8', $_[0]); }
 done_testing();

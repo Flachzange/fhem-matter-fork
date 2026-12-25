@@ -5,11 +5,15 @@ use strict;
 use warnings;
 use utf8;
 use JSON;
+use Math::BigInt;
+use MIME::Base64 qw(decode_base64 encode_base64);
 use List::Util qw(min max);
 use Scalar::Util qw(blessed);
 
 our $init_done; # FHEM startup: statefile and attributes are not yet restored
 our $unicodeEncoding; # FHEM supports both unicode and legacy UTF-8 byte strings.
+
+my $MATTERDevice_version = "V0.58 25.12.2026";
 
 # Globale Matter-Metadaten-IDs. Sie werden unabhängig von der clusterspezifischen
 # Attributdefinition verarbeitet. EventList (0xFFFA) wird für ältere
@@ -29,7 +33,10 @@ my %MATTER_DEVICE_TYPE_LABELS = (
     0x000A => "Door lock",
     0x000E => "Aggregator",
     0x000F => "Generic switch",
+    0x0011 => "Power Source",
+    0x0012 => "OTA Requestor",
     0x0013 => "Bridged node",
+    0x0014 => "OTA Provider",
     0x0015 => "Contact sensor",
     0x0043 => "Water leak detector",
     0x0044 => "Rain sensor",
@@ -96,10 +103,15 @@ sub MATTERDevice_DefaultState {
     };
     my %types = map { $_ => 1 } MATTERDevice_DeviceTypeIds($hash);
     my ($kind) = map { $_->[1] } grep { $types{$_->[0]} } @MATTER_DISPLAY_TYPES;
+    if (!defined($kind) && ($types{0x000E} || $types{0x0013}) &&
+        !grep { !$MATTER_STRUCTURAL_DEVICE_TYPES{$_} } keys %types) {
+        my $online = MATTERDevice_EndpointAvailability($hash);
+        return !defined($online) ? 'unknown' : $online ? 'online' : 'offline';
+    }
     $kind //= 'state';
     return $value->('state') if $kind eq 'state' || ($hash->{endpoint_id} // 0) == 0;
     return 'unknown' if $kind eq 'unsupported';
-    return $value->('alarmExpressedState') if $kind eq 'alarm';
+    return $value->('alarm') if $kind eq 'alarm';
     if ($kind eq 'lock') {
         my $v = $value->('state');
         return $v =~ /\A(?:not_fully_locked|locked|unlocked|unlatched)\z/ ? $v : 'unknown';
@@ -175,8 +187,8 @@ sub MATTERDevice_DefaultState {
 }
 
 sub MATTERDevice_UpdateDisplay {
-    my ($hash) = @_;
-    return unless $init_done && ($hash->{endpoint_id} // 0) > 0;
+    my ($hash, $restored) = @_;
+    return unless ($init_done || $restored) && ($hash->{endpoint_id} // 0) > 0;
     return if defined AttrVal($hash->{NAME}, 'stateFormat', undef);
     $hash->{STATE} = ReplaceEventMap($hash->{NAME}, MATTERDevice_DefaultState($hash), 1);
 }
@@ -447,7 +459,7 @@ my %MATTER_CLUSTERS = (
     0x005C => {
         name       => "SmokeCoAlarm",
         attributes => {
-            0x0000 => { name => "alarmExpressedState", is_reading => 1, value_range => [0, 8],
+            0x0000 => { name => "alarm", is_reading => 1, value_range => [0, 8],
                         transform => sub { (qw(normal smoke_alarm co_alarm battery_alert testing
                             hardware_fault end_of_service interconnect_smoke interconnect_co))[$_[0]] } },
             0x0001 => { name => "smokeState", is_reading => 1 },
@@ -487,7 +499,7 @@ my %MATTER_CLUSTERS = (
             0x000D => { name => "rmsPower", is_reading => 1,
                         transform => sub { defined($_[0]) ? $_[0] / 1000 : undef } },
             0x000E => { name => "frequency", is_reading => 1, value_range => [0, 1000000],
-                        transform => sub { $_[0] / 1000 } },
+                        transform => sub { sprintf('%.3f', $_[0] / 1000) } },
             0x0011 => { name => "powerFactor", is_reading => 1,
                         transform => sub { defined($_[0]) ? $_[0] / 10000 : undef } },
             0x0012 => { name => "neutralCurrent", is_reading => 1,
@@ -726,16 +738,24 @@ sub MATTERDevice_Initialize($) {
     $hash->{ParseFn}  = "MATTERDevice_Parse";
     $hash->{AttrFn}   = "MATTERDevice_Attr";
     $hash->{NotifyFn} = "MATTERDevice_Notify";
+    $hash->{RenameFn} = \&MATTERDevice_Rename;
     $hash->{FW_detailFn} = "MATTERDevice_FWDetail";
     $hash->{FW_deviceOverview} = 1; # Keep FHEMWEB DeviceOverview above the endpoint links.
     $hash->{AttrList} = "IODev " .
                         "readOnly:0,1 " .
                         "disable:0,1 " .
+                        "renameWithRoot:0,1 " .
                         "dimRate:slider,1,1,254 " .
                         "diagnostics:0,1 " .
                         "rawReadings:0,1 " .
                         $readingFnAttributes;
     $hash->{MatchList} = { "1" => ".*" };
+
+    # CommandReload calls Initialize, not Define, for existing devices.
+    for my $device (values %defs) {
+        next unless ($device->{TYPE} // '') eq 'MATTERDevice';
+        $device->{FVERSION} = $MATTERDevice_version;
+    }
 }
 
 # Root status is an interpreted node-wide reachability report, not an endpoint
@@ -754,8 +774,13 @@ sub MATTERDevice_InvalidateAvailability($) {
     my ($root) = @_;
     return unless ($root->{endpoint_id} // 0) == 0;
     delete $root->{helper}{available};
+    delete $root->{helper}{thread_diagnostics};
+    MATTERDevice_RefreshThreadNeighbors($root->{IODev});
     ++$root->{helper}{availability_epoch};
     delete $root->{helper}{capability_refresh};
+    my @children = MATTERDevice_NodeChildren($root);
+    delete $_->{helper}{bridged_reachable} for @children;
+    MATTERDevice_UpdateDisplay($_) for @children;
 }
 
 # Runtime permissions and outstanding operations belong to IO + Matter IDs,
@@ -764,11 +789,12 @@ sub MATTERDevice_InvalidateIdentity {
     my ($hash) = @_;
     MATTERDevice_InvalidateAvailability($hash);
     delete @{$hash->{helper}}{qw(capabilities seen_clusters firmware_available
-        firmware_update_in_flight latest_request enable_sync)};
+        firmware_update_in_flight latest_request enable_sync parts_list bridged_reachable)};
+    delete $hash->{parentEndpoint};
     delete @{$hash}{grep { /^endpoint_\d+$/ } keys %$hash};
     # These saved metadata values also authorize controls, scaling or device
     # interpretation. They cannot describe a different Matter identity.
-    readingsDelete($hash, $_) for qw(.matterReadingSources deviceTypeIds icdSupported
+    readingsDelete($hash, $_) for qw(.matterReadingSources .matterParent deviceTypeIds deviceTypes icdSupported
         icdLitSupported softwareVersion specificationVersion);
     for my $cluster (values %MATTER_CLUSTERS) {
         for my $attribute (values %{$cluster->{attributes} // {}}) {
@@ -876,7 +902,7 @@ sub MATTERDevice_RequestCapabilityRefresh($) {
         all_endpoints => 1, capability_only => 1,
         root_fuuid => $root->{FUUID},
         availability_epoch => $root->{helper}{availability_epoch} // 0,
-        created_at => gettimeofday(),
+        created_at => scalar(gettimeofday()),
     };
     # No physical OnOff, brightness or measurement values are requested.
     my $payload = {
@@ -965,7 +991,10 @@ sub MATTERDevice_UpdateAvailability($$) {
             attempts => 0,
         };
     } elsif (!$boolean) {
+        delete $hash->{helper}{thread_diagnostics};
+        MATTERDevice_RefreshThreadNeighbors($hash->{IODev});
         delete $hash->{helper}{capability_refresh};
+        delete $_->{helper}{bridged_reachable} for MATTERDevice_NodeChildren($hash);
     }
     my $state = $boolean ? 'online' : 'offline';
     my $change_available = ReadingsVal($hash->{NAME}, 'available', '') ne $available;
@@ -989,7 +1018,7 @@ sub MATTERDevice_Attr {
     }
     # FHEM deleteattr accepts a name pattern, or no name to clear all attrs.
     $attr = 'disable' if $op eq 'del' && (!defined($attr) || 'disable' =~ /^$attr$/);
-    if ($attr eq 'readOnly' || $attr eq 'disable') {
+    if ($attr eq 'readOnly' || $attr eq 'disable' || $attr eq 'renameWithRoot') {
         return "$attr is only supported on endpoints (endpoint_id > 0)"
             if $op eq 'set' && ($defs{$name}{endpoint_id} // 0) == 0;
         return "$attr must be 0 or 1"
@@ -1045,7 +1074,8 @@ sub MATTERDevice_Notify($$) {
     my $startup = grep { $_ eq 'INITIALIZED' || $_ eq 'REREADCFG' } @$events;
     if (($hash->{endpoint_id} // 0) > 0) {
         evalStateFormat($hash) if $startup && defined AttrVal($hash->{NAME}, 'stateFormat', undef);
-        MATTERDevice_UpdateDisplay($hash) if $startup ||
+        # Core emits REREADCFG after restoring readings but before init_done=1.
+        MATTERDevice_UpdateDisplay($hash, $startup) if $startup ||
             grep { /\A(?:ATTR|DELETEATTR) \Q$hash->{NAME}\E(?: |\z)/ } @$events;
         return if MATTERDevice_IsDisabled($hash) || !delete($hash->{helper}{enable_sync});
         return if $startup; # Root availability is invalidated during restoration.
@@ -1066,6 +1096,13 @@ sub MATTERDevice_Notify($$) {
     }
     my $name = $hash->{NAME};
     my $io = $hash->{IODev};
+    # Rename notification runs after the root's endpoint cascade and native
+    # association rewrites; formatting here cannot interrupt that cascade.
+    if (grep { /\ARENAMED \S+ \Q$name\E\z/ ||
+               /\A(?:ATTR|DELETEATTR) \Q$name\E(?: |\z)/ } @$events) {
+        delete $hash->{helper}{thread_diagnostics} unless AttrVal($name, 'diagnostics', 0);
+        MATTERDevice_RefreshThreadNeighbors($io);
+    }
     return unless $startup || ($io && grep { $_ eq "ATTR $name IODev $io->{NAME}" } @$events);
     if ($io) {
         my $index = $modules{MATTERDevice}{defptr};
@@ -1079,6 +1116,7 @@ sub MATTERDevice_Notify($$) {
     }
     MATTERDevice_InvalidateAvailability($hash) if $startup;
     MATTERDevice_SetRootState($hash, 'unknown');
+    return undef;
 }
 
 sub MATTERDevice_Define($$) {
@@ -1112,6 +1150,7 @@ sub MATTERDevice_Define($$) {
     }
     $hash->{node_id} = $node_id;
     $hash->{endpoint_id} = $endpoint_id;
+    $hash->{FVERSION} = $MATTERDevice_version;
     # The root name is derived from IODev + node ID, never from the DEF.
     delete $hash->{device};
     
@@ -1134,6 +1173,8 @@ sub MATTERDevice_Define($$) {
 
 sub MATTERDevice_Undef($$) {
 my ($hash, $arg) = @_;
+    delete $hash->{helper}{thread_diagnostics};
+    MATTERDevice_RefreshThreadNeighbors($hash->{IODev});
     MATTERDevice_CancelRequests($hash);
     if (($hash->{node_id}) && ($hash->{endpoint_id} == 0)) {
         my $io_name = $hash->{IODev} ? $hash->{IODev}{NAME} : 'no_io';
@@ -1188,6 +1229,12 @@ sub MATTERDevice_AttributeValue {
                                     : MATTERDevice_NormalizeMatterId($value);
     }
     return MATTERDevice_IdSet($value) if $cluster == 29 && $attribute == 1;
+    if ($cluster == 29 && $attribute == 3) {
+        my $parts = MATTERDevice_IdSet($value);
+        return undef unless $parts && !grep { $_ == 0 || $_ >= 0xFFFF || $_ == $endpoint } keys %$parts;
+        return $parts;
+    }
+    return MATTERDevice_NormalizeBoolean($value) if $cluster == 57 && $attribute == 17;
     if ($cluster == 29 && $attribute == 0) {
         return undef unless ref($value) eq 'ARRAY';
         my %types;
@@ -1200,7 +1247,12 @@ sub MATTERDevice_AttributeValue {
         return keys(%types) ? join(',', map { sprintf('0x%04X', $_) }
             sort {$a <=> $b} keys %types) : undef;
     }
-    return MATTERDevice_NetworkType($value) if $endpoint == 0 && $cluster == 51 && $attribute == 0;
+    if ($endpoint == 0 && $cluster == 51 && $attribute == 0) {
+        my $type = MATTERDevice_NetworkType($value);
+        return undef unless defined $type;
+        return {networkType => $type,
+            %{MATTERDevice_NetworkDiagnosticValues($cluster, $attribute, $value) // {}}};
+    }
     return MATTERDevice_NetworkDiagnosticValues($cluster, $attribute, $value)
         if $endpoint == 0 && ($cluster == 53 || $cluster == 54);
     if (($cluster == 513 && $attribute == 27) || ($cluster == 514 && $attribute == 1)) {
@@ -1821,10 +1873,8 @@ sub MATTERDevice_Set($$@) {
         # ServerList is authoritative for cluster removal, unlike omitted
         # paths in a partially successful attribute read.
         push @paths, "$endpoint_id/29/1";
-        # Root-Descriptor: PartsList mitlesen.
-        if ($endpoint_id == 0) {
-            push @paths, "0/29/3";
-        }
+        # Composition and bridged reachability also belong to non-root endpoints.
+        push @paths, "$endpoint_id/29/3", "$endpoint_id/57/17";
 
         # Als Bulk-Array an den Server schicken.
         if (@paths) {
@@ -1852,7 +1902,7 @@ sub MATTERDevice_Set($$@) {
                 root_fuuid => $root ? $root->{FUUID} : undef,
                 availability_epoch => $root ?
                     ($root->{helper}{availability_epoch} // 0) : 0,
-                created_at => gettimeofday()
+                created_at => scalar(gettimeofday())
             };
 
             my $config_payload = {
@@ -1935,11 +1985,43 @@ sub MATTERDevice_NetworkType {
     return keys(%types) ? join(',', sort keys %types) : 'unknown';
 }
 
-# Opt-in passive diagnostics: no additional server reads or polling.
+# uint64 may arrive as a JSON integer or decimal string. Never coerce it via
+# floating point (including sprintf on a 32-bit Perl). Math::BigInt is core.
+sub MATTERDevice_ThreadAddress {
+    my ($value) = @_;
+    return undef unless defined($value) && !ref($value);
+    if ($value =~ /\A0x([0-9a-f]{1,16})\z/i) {
+        return ('0' x (16 - length($1))) . lc($1);
+    }
+    return undef unless $value =~ /\A[0-9]{1,20}\z/;
+    my $hex = Math::BigInt->new("$value")->as_hex;
+    $hex =~ s/\A0x//;
+    return undef if length($hex) > 16;
+    return ('0' x (16 - length($hex))) . $hex;
+}
+
+# Opt-in passive diagnostics: pure conversion shared with freshness tracking.
 sub MATTERDevice_NetworkDiagnosticValues {
     my ($cluster, $attr, $value) = @_;
     my %readings;
-    if ($cluster == 53) {
+    if ($cluster == 51 && $attr == 0 && ref($value) eq 'ARRAY') {
+        my %addresses;
+        for my $interface (@$value) {
+            next unless ref($interface) eq 'HASH';
+            next unless MATTERDevice_NormalizeBoolean(
+                $interface->{isOperational} // $interface->{'1'});
+            next unless ($interface->{type} // $interface->{'7'} // '') eq '4';
+            my $bytes = $interface->{hardwareAddress} // $interface->{'4'};
+            # matterjs-server encodes octet strings as canonical Base64.
+            next unless defined($bytes) && !ref($bytes) &&
+                        $bytes =~ /\A[A-Za-z0-9+\/]{11}=\z/;
+            my $decoded = decode_base64($bytes);
+            next unless length($decoded) == 8 && encode_base64($decoded, '') eq $bytes;
+            $addresses{unpack('H*', $decoded)} = 1;
+        }
+        $readings{threadExtAddress} = keys(%addresses) == 1 ? (keys %addresses)[0] : 'unknown'
+            if %addresses;
+    } elsif ($cluster == 53) {
         if ($attr == 0 && defined($value) && !ref($value) &&
             $value =~ /^\d+$/ && $value <= 255) {
             $readings{threadChannel} = int($value);
@@ -1956,13 +2038,21 @@ sub MATTERDevice_NetworkDiagnosticValues {
         } elsif ($attr == 2 && defined($value) && !ref($value) &&
                  length($value) <= 128) {
             $readings{threadNetwork} = $value;
+        } elsif ($attr == 4 || $attr == 63) {
+            my $address = MATTERDevice_ThreadAddress($value);
+            $readings{$attr == 4 ? '_threadNetworkId' : 'threadExtAddress'} = $address
+                if defined $address;
+        } elsif ($attr == 64 && defined($value) && !ref($value) &&
+                 $value =~ /\A[0-9]+\z/ && $value <= 0xFFFF) {
+            $readings{threadRloc16} = 0 + $value;
         } elsif ($attr == 7 && ref($value) eq 'ARRAY' && @$value <= 256) {
             $readings{threadNeighbors} = scalar(@$value);
             my @neighbors;
             my ($best_rssi, $best_lqi);
             foreach my $n (@$value) {
                 next unless ref($n) eq 'HASH';
-                my $child = $n->{isChild} // $n->{'13'} // 0;
+                my $child = MATTERDevice_NormalizeBoolean($n->{isChild} // $n->{'13'} // 0);
+                next unless defined $child;
                 my $rssi = $n->{averageRssi} // $n->{'6'} //
                            $n->{lastRssi} // $n->{'7'};
                 next unless defined($rssi) && !ref($rssi) &&
@@ -1971,18 +2061,16 @@ sub MATTERDevice_NetworkDiagnosticValues {
                     $best_rssi = $rssi;
                     $best_lqi = $n->{lqi} // $n->{'5'};
                 }
-                my $id = $n->{extAddress} // $n->{'0'} // 'unknown';
-                $id = 'unknown' if ref($id) || length("$id") > 24;
-                push @neighbors, [$rssi,
-                    "$id (" . ($child ? 'child' : 'router') . ", $rssi dBm)"];
+                my $id = MATTERDevice_ThreadAddress($n->{extAddress} // $n->{'0'});
+                my $rloc = $n->{rloc16} // $n->{'2'};
+                $rloc = undef unless defined($rloc) && !ref($rloc) &&
+                    $rloc =~ /\A[0-9]+\z/ && $rloc < 0xFC00 && !($rloc & 0x0200);
+                push @neighbors, {address => $id, rloc => $rloc, child => $child, rssi => $rssi};
             }
             $readings{rssi} = $best_rssi if defined $best_rssi;
             $readings{lqi} = $best_lqi if defined($best_lqi) &&
                                !ref($best_lqi) && $best_lqi =~ /^[0-3]$/;
-            @neighbors = sort { $b->[0] <=> $a->[0] } @neighbors;
-            splice(@neighbors, 16) if @neighbors > 16;
-            $readings{threadNeighborList} = @neighbors ?
-                substr(join(', ', map { $_->[1] } @neighbors), 0, 600) : 'none';
+            $readings{_threadNeighbors} = [sort { $b->{rssi} <=> $a->{rssi} } @neighbors];
         }
     } elsif ($cluster == 54 && $attr == 4 && defined($value) &&
              !ref($value) && $value =~ /^-?\d+$/ &&
@@ -1996,9 +2084,88 @@ sub MATTERDevice_UpdateNetworkDiagnostics {
     my ($hash, $readings) = @_;
     return unless ($hash->{endpoint_id} // 0) == 0 &&
                   AttrVal($hash->{NAME}, 'diagnostics', 0);
-    while (my ($reading, $val) = each %$readings) {
+    my $state = $hash->{helper}{thread_diagnostics} //= {};
+    if (defined($readings->{_threadNetworkId}) && defined($state->{_threadNetworkId}) &&
+        $readings->{_threadNetworkId} ne $state->{_threadNetworkId}) {
+        %$state = (); # A different network cannot reuse the old topology.
+    }
+    # Runtime identity/topology precedes synchronous FHEM reading events.
+    for my $key (qw(threadExtAddress threadRloc16 threadRole _threadNetworkId _threadNeighbors)) {
+        $state->{$key} = $readings->{$key} if exists $readings->{$key};
+    }
+    for my $reading (sort keys %$readings) {
+        next if $reading =~ /\A_/ || $reading eq 'networkType';
+        my $val = $readings->{$reading};
         MATTERDevice_ReadingsSingleUpdate($hash, $reading, $val, 1)
             if ReadingsVal($hash->{NAME}, $reading, '') ne "$val";
+        return unless ($defs{$hash->{NAME}} // '') eq $hash &&
+            ($hash->{helper}{thread_diagnostics} // '') eq $state &&
+            AttrVal($hash->{NAME}, 'diagnostics', 0);
+    }
+    MATTERDevice_RefreshThreadNeighbors($hash->{IODev})
+        if grep { exists $readings->{$_} }
+            qw(threadExtAddress threadRloc16 threadRole _threadNetworkId _threadNeighbors);
+}
+
+# Shared presentation model for the plain reading and FHEMWEB. It resolves
+# current device names without publishing events or parsing display strings.
+sub MATTERDevice_ThreadNeighborRows {
+    my ($root) = @_;
+    return undef unless $root && ($root->{endpoint_id} // -1) == 0 &&
+        $root->{helper}{available} && AttrVal($root->{NAME}, 'diagnostics', 0);
+    my $io = $root->{IODev};
+    # MATTER_Close invalidates every root before allowing reading events.
+    return undef if !$io || $io->{helper}{closing};
+    my $state = $root->{helper}{thread_diagnostics};
+    return undef unless $state && exists $state->{_threadNeighbors};
+    my $rows = $state->{_threadNeighbors};
+    my %names;
+    if (defined $state->{_threadNetworkId}) {
+        for my $other (values %defs) {
+            next unless ($other->{TYPE} // '') eq 'MATTERDevice' &&
+                ($other->{endpoint_id} // -1) == 0 && ($other->{IODev} // '') eq $io &&
+                $other->{helper}{available} && AttrVal($other->{NAME}, 'diagnostics', 0);
+            my $identity = $other->{helper}{thread_diagnostics} // {};
+            next unless ($identity->{_threadNetworkId} // '') eq $state->{_threadNetworkId};
+            my $address = $identity->{threadExtAddress};
+            next unless defined($address) && $address =~ /\A[0-9a-f]{16}\z/;
+            push @{$names{$address}}, $other->{NAME};
+        }
+    }
+    my $rloc = $state->{threadRloc16};
+    my @parents;
+    if (($state->{threadRole} // '') =~ /\A(?:sleepy_end_device|end_device|reed)\z/ &&
+        defined($rloc) && $rloc < 0xFC00 && !($rloc & 0x0200) && ($rloc & 0x01FF)) {
+        @parents = grep { !$_->{child} && defined($_->{rloc}) &&
+            $_->{rloc} == ($rloc & 0xFC00) } @$rows;
+    }
+    my @display;
+    for my $neighbor (@$rows) {
+        my $id = $neighbor->{address} // 'unknown';
+        my $device = $names{$id} && @{$names{$id}} == 1 ? $names{$id}[0] : undef;
+        my $role = @parents == 1 && $neighbor eq $parents[0] ? 'parent' :
+            $neighbor->{child} ? 'child' : 'router';
+        push @display, {label => $device // $id, device => $device,
+            role => $role, rssi => $neighbor->{rssi}};
+        last if @display == 16;
+    }
+    return \@display;
+}
+
+# Reformat accepted cached data after metadata/lifecycle changes, never poll.
+sub MATTERDevice_RefreshThreadNeighbors {
+    my ($io) = @_;
+    return if !$io || $io->{helper}{closing};
+    for my $root (values %defs) {
+        next unless ($root->{TYPE} // '') eq 'MATTERDevice' && ($root->{IODev} // '') eq $io;
+        # Resolve again after any synchronous events from the previous root.
+        my $rows = MATTERDevice_ThreadNeighborRows($root);
+        next unless defined $rows;
+        my $list = @$rows ? substr(join(', ', map {
+            "$_->{label} ($_->{role}, $_->{rssi} dBm)"
+        } @$rows), 0, 600) : 'none';
+        MATTERDevice_ReadingsSingleUpdate($root, 'threadNeighborList', $list, 1)
+            if ReadingsVal($root->{NAME}, 'threadNeighborList', '') ne $list;
     }
 }
 sub MATTERDevice_RawDiagnostic {
@@ -2111,7 +2278,7 @@ sub MATTERDevice_SendRequests {
             node_id => $hash->{node_id}, endpoint_id => $hash->{endpoint_id} // 0,
             attribute_path => $payload->{args}{attribute_path},
             reading => $reading, group => $group,
-            started_at => gettimeofday(), timeout => $timeout,
+            started_at => scalar(gettimeofday()), timeout => $timeout,
         };
     }
     # Install ownership before send: a callback may complete or close the IO.
@@ -2366,12 +2533,21 @@ sub MATTERDevice_HandleNodeOperation {
 }
 sub MATTERDevice_ProcessAttributeValue($$$$) {
     my ($hash, $cluster_id, $attr_id, $value) = @_; # quick unpack
-    return if MATTERDevice_IsDisabled($hash);
     my $name = $hash->{NAME};
 
     # Cluster-ID und Attribut-ID sicher als numerischen/hexadezimalen Wert behandeln
     $cluster_id = hex($cluster_id) if $cluster_id =~ /^0x/i;
     $attr_id    = hex($attr_id)    if $attr_id =~ /^0x/i;
+
+    # Composition is structural even for a locally disabled endpoint. Device
+    # identity/reachability must be processed before any functional values.
+    return if MATTERDevice_IsDisabled($hash) && !($cluster_id == 29 && $attr_id == 3);
+    my $structural = $cluster_id == 29 || $cluster_id == 57 ||
+        exists $MATTER_GLOBAL_ATTRIBUTES{$attr_id};
+    if (!$structural && MATTERDevice_BridgedAncestors($hash)) {
+        my $online = MATTERDevice_EndpointAvailability($hash);
+        return unless $online;
+    }
 
     my $cluster = $MATTER_CLUSTERS{$cluster_id};
 
@@ -2383,6 +2559,37 @@ sub MATTERDevice_ProcessAttributeValue($$$$) {
     }
     $value = MATTERDevice_AttributeValue($cluster_id, $attr_id, $value, $hash->{endpoint_id} // 0);
     return unless defined $value;
+
+    my $root = ($hash->{endpoint_id} // 0) == 0 ? $hash :
+        MATTERDevice_LookupRoot($hash->{IODev}, $hash->{node_id});
+    if ($cluster_id == 29 && $attr_id == 3) {
+        $hash->{helper}{parts_list} = $value;
+        MATTERDevice_SyncNodeReadings($root);
+        return;
+    }
+    if ($cluster_id == 57 && $attr_id == 17 && ($hash->{endpoint_id} // 0) > 0) {
+        my $previous = $hash->{helper}{bridged_reachable};
+        $hash->{helper}{bridged_reachable} = $value;
+        # An old read must not replay values across a bridged offline cycle.
+        if ($root && defined($previous) && $previous != $value) {
+            ++$root->{helper}{availability_epoch};
+            my $io = $root->{IODev};
+            my @affected = grep {
+                my $child = $_;
+                grep { $_ eq $hash } MATTERDevice_BridgedAncestors($child)
+            } MATTERDevice_NodeChildren($root);
+            # Reuse snapshot exclusions: a delayed discovery must not replay
+            # physical data across a bridged offline/online cycle either.
+            for my $id (keys %{$io->{helper}{pending_command} // {}}) {
+                my $command = $io->{helper}{pending_command}{$id};
+                next if ref($command) || ($command ne 'get_nodes' && $command ne 'start_listening');
+                $io->{helper}{pending_snapshot_touched}{$id}{$root->{node_id}}{excluded_endpoints}{$_->{endpoint_id}} = 1
+                    for @affected;
+            }
+        }
+        MATTERDevice_SyncNodeReadings($root);
+        return;
+    }
 
     if ($cluster_id == 29 && $attr_id == 1) {
         my $servers = $value;
@@ -2460,15 +2667,24 @@ sub MATTERDevice_ProcessAttributeValue($$$$) {
     # Persist the advertised IDs as a canonical reading. Unlike helper data,
     # regular FHEM readings survive a restart through the statefile/configDB.
     if ($cluster_id == 0x001D && $attr_id == 0x0000) {
-        if (ReadingsVal($name, 'deviceTypeIds', '') ne $value) {
-            MATTERDevice_ReadingsSingleUpdate($hash, 'deviceTypeIds', $value, 1);
-            MATTERDevice_EnsureTypeGroup($hash);
-        }
+        my $labels = join(', ', map { $MATTER_DEVICE_TYPE_LABELS{hex($_)} // $_ } split /,/, $value);
+        readingsBeginUpdate($hash);
+        readingsBulkUpdate($hash, 'deviceTypeIds', $value)
+            if ReadingsVal($name, 'deviceTypeIds', '') ne $value;
+        readingsBulkUpdate($hash, 'deviceTypes', $labels)
+            if ReadingsVal($name, 'deviceTypes', '') ne $labels;
+        MATTERDevice_ReadingsEndUpdate($hash, 1);
+        MATTERDevice_EnsureTypeGroup($hash);
+        MATTERDevice_SyncNodeReadings($root);
         return;
     }
     if (($hash->{endpoint_id} // 0) == 0 &&
         $cluster_id == 0x0033 && $attr_id == 0) {
-        my $type = $value;
+        my $epoch = $hash->{helper}{availability_epoch} // 0;
+        MATTERDevice_UpdateNetworkDiagnostics($hash, $value);
+        return unless ($defs{$hash->{NAME}} // '') eq $hash &&
+            ($hash->{helper}{availability_epoch} // 0) == $epoch;
+        my $type = $value->{networkType};
         MATTERDevice_ReadingsSingleUpdate($hash, 'networkType', $type, 1)
             if defined($type) && ReadingsVal($name, 'networkType', '') ne $type;
         return;
@@ -2600,6 +2816,17 @@ sub MATTERDevice_Parse($ $;$) {
     return MATTERDevice_ProcessMessage($hash, $decoded, $received);
 }
 
+# Shared order for discovery and read replies: every endpoint's identity,
+# composition and reachability precede physical values. ServerList stays last.
+sub MATTERDevice_AttributeOrder {
+    my ($path) = @_;
+    return 0 if $path =~ m{/29/0$};
+    return 1 if $path =~ m{/29/3$};
+    return 2 if $path =~ m{/57/17$};
+    return 4 if $path =~ m{/29/1$};
+    return 3;
+}
+
 sub MATTERDevice_ProcessMessage {
     my ($hash, $decoded, $received) = @_;
     $received //= {};
@@ -2631,24 +2858,17 @@ sub MATTERDevice_ProcessMessage {
                 my $child = MATTERDevice_GetOrCreateChild($hash, $ep);
                 MATTERDevice_RecordReceive($child, $received);
             } elsif ($my_endpoint == 0 && $ep == 0 &&
-                     $cluster == 0x001D && $attr == 3 &&
-                     ref($val) eq 'ARRAY') {
-                MATTERDevice_GetOrCreateChild($hash, $_)
-                    for grep { defined($_) && !ref($_) && /^\d+$/ && $_ > 0 } @$val;
+                     $cluster == 0x001D && $attr == 3) {
+                my $parts = MATTERDevice_AttributeValue($cluster, $attr, $val, 0);
+                MATTERDevice_GetOrCreateChild($hash, $_) for sort { $a <=> $b } keys %{$parts // {}};
             }
             return;
         }
         if ($ep == $my_endpoint) {
             # Spezialbehandlung für PartsList (Cluster 0x001D / 29, Attribut 0x0003 / 3)
-            if ($cluster == 0x001D && $attr == 0x0003 && ref($val) eq 'ARRAY') {
-                Log3 $name, 3, "MATTERDevice: Found PartsList on node $hash->{node_id}, endpoints: " . join(", ", @{$val});
-                foreach my $child_ep (@{$val}) {
-                    next unless defined($child_ep) && !ref($child_ep) && $child_ep =~ /^\d+$/;
-                    # Only root endpoints may create sibling endpoints.
-                    if ($my_endpoint == 0 && $child_ep != $my_endpoint) {
-                        MATTERDevice_GetOrCreateChild($hash, $child_ep);
-                    }
-                }
+            if ($my_endpoint == 0 && $cluster == 29 && $attr == 3) {
+                my $parts = MATTERDevice_AttributeValue($cluster, $attr, $val, 0);
+                MATTERDevice_GetOrCreateChild($hash, $_) for sort { $a <=> $b } keys %{$parts // {}};
             }
             MATTERDevice_ProcessAttributeValue($hash, $cluster, $attr, $val);
         } else {
@@ -2680,8 +2900,7 @@ sub MATTERDevice_ProcessMessage {
         # Missing paths can be individual read failures. Valid reports replace
         # metadata per path; only an explicit ServerList proves cluster removal.
         for my $path (sort {
-            ($a =~ m{/29/1$} ? 2 : $a =~ m{/29/0$} ? 0 : 1) <=>
-            ($b =~ m{/29/1$} ? 2 : $b =~ m{/29/0$} ? 0 : 1)
+            MATTERDevice_AttributeOrder($a) <=> MATTERDevice_AttributeOrder($b) || $a cmp $b
         } keys %{$decoded->{result}}) {
             my $value = $decoded->{result}->{$path};
             if ($path =~ m{^(\d+)/(\d+)/(\d+)$}) {
@@ -2726,6 +2945,8 @@ sub MATTERDevice_ProcessMessage {
         return unless $child;
         MATTERDevice_RecordReceive($child, $received);
         return if MATTERDevice_IsDisabled($child);
+        return if MATTERDevice_BridgedAncestors($child) &&
+            !MATTERDevice_EndpointAvailability($child);
         return unless $cluster == 0x003B;
         my %events = (1 => 'pressed', 2 => 'long',
                       3 => 'short', 4 => 'long_release');
@@ -2772,8 +2993,7 @@ sub MATTERDevice_ProcessMessage {
 
         if ($attributes && ref($attributes) eq 'HASH') {
             for my $path (sort {
-                ($a =~ m{/29/1$} ? 2 : $a =~ m{/29/0$} ? 0 : 1) <=>
-                ($b =~ m{/29/1$} ? 2 : $b =~ m{/29/0$} ? 0 : 1)
+                MATTERDevice_AttributeOrder($a) <=> MATTERDevice_AttributeOrder($b) || $a cmp $b
             } keys %{$attributes}) {
                 my $value = $attributes->{$path};
                 if ($path =~ m{^(\d+)/(\d+)/(\d+)$}) {
@@ -2952,7 +3172,7 @@ sub MATTERDevice_EnsureTypeGroup($) {
         return if @types > 1 || !@declared;
         $group = @types
             ? ($MATTER_DEVICE_TYPE_LABELS{$types[0]} // sprintf("0x%04X", $types[0]))
-            : 'Matter Infrastruktur';
+            : 'Matter Infrastructure';
     }
 
     my $current = AttrVal($name, 'group', undef);
@@ -2960,7 +3180,7 @@ sub MATTERDevice_EnsureTypeGroup($) {
     if (defined($current)) {
         # An existing device-type group may follow a changed Descriptor.
         # Other existing groups remain user-owned.
-        my %type_labels = map { $_ => 1 } (values %MATTER_DEVICE_TYPE_LABELS, 'Matter Infrastruktur');
+        my %type_labels = map { $_ => 1 } (values %MATTER_DEVICE_TYPE_LABELS, 'Matter Infrastructure');
         return if $root || (!$type_labels{$current} && $current !~ /^0x[0-9A-F]{4,8}$/);
     }
 
@@ -2990,6 +3210,49 @@ sub MATTERDevice_NodeChildren($) {
     } values %defs;
 }
 
+# CommandRename has already renamed the root when it calls RenameFn; callback
+# returns cannot veto that change. Preflight all endpoint targets before using
+# the native rename path (attributes, associatedWith and RENAMED events).
+sub MATTERDevice_Rename {
+    my ($new, $old) = @_;
+    my $root = $defs{$new};
+    return unless $root && ($root->{endpoint_id} // 0) == 0;
+
+    my @plan;
+    my %targets;
+    my @children = MATTERDevice_NodeChildren($root);
+    $_->{device} = $new for @children; # Also update protected/conflicting children.
+    for my $child (@children) {
+        next unless AttrVal($child->{NAME}, 'renameWithRoot', 1);
+        my $target = $new . '_EP' . $child->{endpoint_id};
+        if (!goodDeviceName($target) || $targets{$target}++ ||
+            ($defs{$target} && $defs{$target} ne $child)) {
+            Log3 $new, 2, "MATTERDevice: Root renamed from $old to $new; " .
+                "endpoints unchanged: target $target is invalid, occupied or duplicated";
+            return;
+        }
+        push @plan, [$child, $target];
+    }
+    for my $entry (@plan) {
+        my ($child, $target) = @$entry;
+        # Native RENAMED notifies run synchronously between endpoints. Do not
+        # rename a replacement or a child moved out of this node by a notify.
+        unless (($defs{$new} // '') eq $root &&
+                ($defs{$child->{NAME}} // '') eq $child &&
+                grep { $_ eq $child } MATTERDevice_NodeChildren($root)) {
+            Log3 $new, 2, "MATTERDevice: Endpoint rename stopped after root rename to $new: ownership changed";
+            return;
+        }
+        next if $child->{NAME} eq $target;
+        my $error = CommandRename(undef, "$child->{NAME} $target");
+        if ($error) {
+            Log3 $new, 2, "MATTERDevice: Endpoint rename stopped after root rename to $new: $error";
+            return;
+        }
+    }
+    return undef;
+}
+
 # Synchronize node-wide readings and the native FHEMWEB root association,
 # using the same IODev/node membership as the endpoint link list. Newly
 # created children can be updated individually. Missing or unchanged values
@@ -2997,7 +3260,26 @@ sub MATTERDevice_NodeChildren($) {
 sub MATTERDevice_SyncNodeReadings($;$) {
     my ($root, $only_child) = @_;
     return unless $root && ($root->{endpoint_id} // 0) == 0;
-    my @children = $only_child ? ($only_child) : MATTERDevice_NodeChildren($root);
+    my @all = MATTERDevice_NodeChildren($root);
+    my %endpoints = map { $_->{endpoint_id} => $_ } ($root, @all);
+    $root->{'endpoint_' . $_->{endpoint_id}} = $_ for @all;
+    for my $child (@all) {
+        my $ep = $child->{endpoint_id};
+        my @owners = grep { $_ != $ep && $endpoints{$_}{helper}{parts_list}{$ep} }
+            keys %endpoints;
+        # Full-family lists include grandchildren. Remove every ancestor that
+        # names another candidate; only a unique immediate parent is usable.
+        my @direct = grep {
+            my $candidate = $_;
+            !grep { $_ != $candidate && $endpoints{$candidate}{helper}{parts_list}{$_} } @owners
+        } @owners;
+        if (@direct == 1) {
+            $child->{parentEndpoint} = 0 + $direct[0];
+        } else {
+            delete $child->{parentEndpoint};
+        }
+    }
+    my @children = $only_child ? ($only_child) : @all;
 
     foreach my $child (@children) {
         my @changes;
@@ -3005,9 +3287,15 @@ sub MATTERDevice_SyncNodeReadings($;$) {
             next if MATTERDevice_IsDisabled($child);
             next if $reading eq 'model' &&
                 !$root->{helper}{available};
-            my $source = $root->{READINGS}{$reading};
-            next unless ref($source) eq 'HASH';
-            my $value = $source->{VAL};
+            my $value;
+            if ($reading eq 'available' && MATTERDevice_BridgedAncestors($child)) {
+                my $online = MATTERDevice_EndpointAvailability($child);
+                $value = defined($online) ? ($online ? 'true' : 'false') : 'unknown';
+            } else {
+                my $source = $root->{READINGS}{$reading};
+                next unless ref($source) eq 'HASH';
+                $value = $source->{VAL};
+            }
             next unless defined($value) && !ref($value);
             my $previous = ReadingsVal($child->{NAME}, $reading, undef);
             next if defined($previous) && $previous eq $value;
@@ -3023,11 +3311,66 @@ sub MATTERDevice_SyncNodeReadings($;$) {
         push @changes, ['associatedWith', length($links) ? "$links $root_name" : $root_name]
             unless $linked{$root_name};
 
-        next unless @changes;
+        # Persist only the module-owned parent reference separately so native
+        # rename and statefile restore keep its ownership distinguishable from
+        # arbitrary user associations. parentEndpoint itself remains numeric.
+        my $parent = defined($child->{parentEndpoint}) ? $endpoints{$child->{parentEndpoint}} : undef;
+        my $parent_name = $parent && $parent ne $root ? $parent->{NAME} : '';
+        my $parent_id = length($parent_name) ? $child->{parentEndpoint} : '';
+        my $old_id = ReadingsVal($child->{NAME}, '.matterParent', '');
+        my $old_parent = length($old_id) && $endpoints{$old_id} ? $endpoints{$old_id}{NAME} : '';
+        # An already present user link is reused without claiming ownership.
+        my $owned_id = length($parent_name) &&
+            (!$linked{$parent_name} || $old_id eq $parent_id) ? $parent_id : '';
+        if ($old_id ne $owned_id) {
+            my @links = grep { length && $_ ne $old_parent } split /[ ,]+/, $links;
+            my %keep = map { $_ => 1 } @links;
+            push @links, $root_name unless $keep{$root_name}++;
+            push @links, $parent_name if length($parent_name) && !$keep{$parent_name};
+            @changes = grep { $_->[0] ne 'associatedWith' } @changes;
+            push @changes, ['associatedWith', join(' ', @links)], ['.matterParent', $owned_id];
+        } elsif (length($parent_name) && !$linked{$parent_name}) {
+            push @changes, ['associatedWith', "$links $parent_name"];
+        }
+
+        unless (@changes) { MATTERDevice_UpdateDisplay($child); next; }
         readingsBeginUpdate($child);
         readingsBulkUpdate($child, $_->[0], $_->[1]) foreach @changes;
         MATTERDevice_ReadingsEndUpdate($child, 1);
     }
+}
+
+# Resolve bridged containers by endpoint IDs within the owning IO/node only.
+# A bridged endpoint can also carry its own functional application type.
+sub MATTERDevice_BridgedAncestors {
+    my ($hash) = @_;
+    return () unless ($hash->{endpoint_id} // 0) > 0;
+    my $root = MATTERDevice_LookupRoot($hash->{IODev}, $hash->{node_id});
+    my (@bridged, %seen);
+    while ($hash && !$seen{$hash->{endpoint_id}}++) {
+        push @bridged, $hash if grep { $_ == 0x0013 } MATTERDevice_DeviceTypeIds($hash);
+        $hash = $root && defined($hash->{parentEndpoint}) ?
+            $root->{'endpoint_' . $hash->{parentEndpoint}} : undef;
+        last if $hash && (($defs{$hash->{NAME}} // '') ne $hash ||
+            ($hash->{IODev} // '') ne ($root->{IODev} // '') ||
+            ($hash->{node_id} // '') ne $root->{node_id});
+    }
+    return @bridged;
+}
+
+sub MATTERDevice_EndpointAvailability {
+    my ($hash) = @_;
+    my $root = ($hash->{endpoint_id} // 0) == 0 ? $hash :
+        MATTERDevice_LookupRoot($hash->{IODev}, $hash->{node_id});
+    return undef unless $root && defined $root->{helper}{available};
+    return 0 unless $root->{helper}{available};
+    my $unknown;
+    for my $bridge (MATTERDevice_BridgedAncestors($hash)) {
+        my $reachable = $bridge->{helper}{bridged_reachable};
+        return 0 if defined($reachable) && !$reachable;
+        $unknown = 1 unless defined $reachable;
+    }
+    return $unknown ? undef : 1;
 }
 
 # Prefer the Descriptor's actual Matter device types. When unavailable, label
@@ -3064,21 +3407,52 @@ sub MATTERDevice_EndpointType($) {
 # Additional content for the existing root device (endpoint 0) in FHEMWEB.
 sub MATTERDevice_FWDetail($) {
     my ($web, $name, $room) = @_;
-    my @children = MATTERDevice_NodeChildren($defs{$name});
-    return undef unless @children;
+    my $root = $defs{$name};
+    return undef unless $root && ($root->{endpoint_id} // -1) == 0;
+    my @children = MATTERDevice_NodeChildren($root);
+    my $html = '';
+    # Keep the theme's full-width frame. Content columns take only their
+    # intrinsic width; an empty trailing column absorbs the remaining space.
+    my $columns = '<colgroup><col span="3" style="width:1%">'
+                . '<col style="width:100%"></colgroup>';
+    my $spacer = '<td aria-hidden="true"></td>';
 
     # FHEMWEB themes style <th> prominently (e.g. large red bold text).
     # Use plain table cells for a quiet, compact heading row instead.
-    my $html = '<div class="makeTable wide"><span class="mkTitle">Matter endpoints</span>'
-             . '<table class="block wide"><tr><td>EP</td><td>Type</td><td>FHEM device</td></tr>';
-    for my $child (@children) {
-        my $endpoint = int($child->{endpoint_id});
-        my $type = FW_htmlEscape(MATTERDevice_EndpointType($child));
-        my $label = FW_htmlEscape($child->{NAME});
-        my $target = '?detail=' . urlEncode($child->{NAME});
-        $html .= qq(<tr><td>$endpoint</td><td>$type</td><td><a href="$target">$label</a></td></tr>);
+    if (@children) {
+        $html .= '<div class="makeTable wide"><span class="mkTitle">Matter endpoints</span>'
+               . '<table class="block wide">' . $columns
+               . '<tr style="white-space:nowrap"><td>EP</td><td>Type</td><td>FHEM device</td>' . $spacer . '</tr>';
+        for my $child (@children) {
+            my $endpoint = int($child->{endpoint_id});
+            my $type = FW_htmlEscape(MATTERDevice_EndpointType($child));
+            my $label = FW_htmlEscape($child->{NAME});
+            my $target = '?detail=' . urlEncode($child->{NAME});
+            $html .= qq(<tr style="white-space:nowrap"><td>$endpoint</td><td>$type</td><td><a href="$target">$label</a></td>$spacer</tr>);
+        }
+        $html .= '</table></div>';
     }
-    return $html . '</table></div>';
+
+    # Opt-in is checked on every page render, including after diagnostics was
+    # disabled while the old plain diagnostic readings were retained.
+    my $neighbors = MATTERDevice_ThreadNeighborRows($root);
+    if ($neighbors && @$neighbors) {
+        $html .= '<div class="makeTable wide"><span class="mkTitle">Thread neighbors</span>'
+               . '<table class="block wide">' . $columns
+               . '<tr style="white-space:nowrap"><td>Neighbor</td><td>Role</td><td>RSSI</td>' . $spacer . '</tr>';
+        for my $neighbor (@$neighbors) {
+            my $label = FW_htmlEscape($neighbor->{label});
+            if (defined $neighbor->{device}) {
+                my $target = '?detail=' . urlEncode($neighbor->{device});
+                $label = qq(<a href="$target">$label</a>);
+            }
+            my $role = FW_htmlEscape($neighbor->{role});
+            my $rssi = FW_htmlEscape($neighbor->{rssi});
+            $html .= qq(<tr style="white-space:nowrap"><td>$label</td><td>$role</td><td>$rssi dBm</td>$spacer</tr>);
+        }
+        $html .= '</table></div>';
+    }
+    return length($html) ? $html : undef;
 }
 
 sub MATTERDevice_GetOrCreateChild($$) {
@@ -3186,6 +3560,10 @@ sub MATTERDevice_GetOrCreateChild($$) {
 
 <a id="MATTERDevice" name="MATTERDevice"></a>
 <h3>MATTERDevice</h3>
+<p>The <code>FVERSION</code> internal shows the loaded MATTERDevice module version
+on every root and endpoint, including offline devices. All instances share the
+same module code and version. The MATTER IO has its own module version;
+<code>firmwareVersion</code> describes the physical device separately.</p>
 <p>A MATTERDevice represents a Matter node (root endpoint 0) or one of its
 additional endpoints. It uses the assigned MATTER IO device to receive attribute
 updates and send supported commands. The module preserves existing FHEM names
@@ -3201,7 +3579,7 @@ initial STATE, allowing the normal statefile restoration at startup.</p>
   <li><b>Set:</b> Depending on the reported capabilities:
       <code>on</code>, <code>off</code>, <code>brightness</code>, <code>ct</code>,
       <code>rgb</code>, <code>getConfig</code> and supported device-specific commands.</li>
-  <li><b>Attributes:</b> <code>IODev</code>, endpoint <code>readOnly</code> / <code>disable</code>, opt-in
+  <li><b>Attributes:</b> <code>IODev</code>, endpoint <code>readOnly</code> / <code>disable</code> / <code>renameWithRoot</code>, opt-in
       <code>diagnostics</code> / <code>rawReadings</code>, dimming
       <code>dimRate</code>. Physical limits are reported readings.
       Set commands depend on reported Matter capabilities, not local capability flags.</li>
@@ -3256,15 +3634,31 @@ existing sensor lifecycle suite models restoration.</p></li>
       reading after a restart, so endpoint type labels and automatic grouping
       do not depend on a new server connection. Invalid or missing Descriptor
       updates do not overwrite known IDs.</li>
-  <li><b>Readings model and available:</b> The root's <code>model</code> (from
-      BasicInformation) and node-wide <code>available</code> are mirrored to
-      its endpoints if reported. <code>available=true/false</code> describes
-      node reachability, not individual endpoint functionality. Unchanged
-      values do not generate repeated endpoint events.</li>
-  <li><b>Reading associatedWith:</b> Endpoints reference their current root
-      through FHEM's native <code>Probably associated with</code> navigation.
-      User-added associations are preserved. FHEM updates the reference when
-      the root device is renamed; no additional HTML navigation is needed.</li>
+  <li><b>Reading deviceTypes:</b> All reported device types as readable labels,
+      including structural companions (<code>Power Source</code>,
+      <code>OTA Requestor</code>, <code>OTA Provider</code>); unknown IDs retain
+      hexadecimal labels. Names describe device types, not firmware-update availability.</li>
+  <li><b>Readings model and available:</b> The root model is mirrored when known.
+      Ordinary endpoints follow node availability. Bridged devices and their
+      functional descendants combine root availability with each enclosing
+      Bridged Node's <code>Reachable</code> (cluster 57, attribute 17): false if
+      either is offline, true only if both are online, otherwise unknown.
+      Functional values are preserved while bridged availability is false or
+      unknown; composition, device types and reachability still update.
+      IO loss or root offline requires fresh bridged reachability on return.</li>
+  <li><b>Internal parentEndpoint / reading associatedWith:</b> Descriptor
+      <code>PartsList</code> determines a unique immediate parent, including
+      full-family lists with grandchildren. Missing/ambiguous parents stay
+      unset. <code>device</code> continues to name the root. Endpoints link to
+      the root and their immediate parent through native FHEMWEB navigation.
+      Other user links remain; native rename updates names without additional
+      rename cascades. Hidden <code>.matterParent</code> stores only the numeric
+      module-owned parent link for cleanup after structure changes/restart.</li>
+  <li><b>Bridge endpoint behavior:</b> Hardware <strong>untested</strong>.
+      Pure Aggregator/Bridged Node endpoints display online/offline/unknown;
+      functional companion types retain their physical display and grouping.
+      Explicit stateFormat remains authoritative. No extra attributes, timers
+      or polling; getConfig includes the endpoint's PartsList and Reachable.</li>
   <li>Set commands marked <code>noArg</code> reject additional arguments before sending.</li>
   <li><b>Capabilities:</b> Cluster commands such as on and identify require a matching endpoint
       <code>AcceptedCommandList</code> entry and applicable
@@ -3279,7 +3673,7 @@ existing sensor lifecycle suite models restoration.</p></li>
 <p>Changing the actual IO instance or Matter IDs invalidates old capabilities, firmware offers and control-relevant metadata (device types, ICD permissions, software/specification versions and limits). Other saved physical readings and local attributes remain. Rename and unchanged DEF confirmation preserve identity; an occupied root target is rejected before modification.</p>
 <h4>Attributes</h4>
 <p>Select an attribute in FHEMWEB to show its description. Active device
-settings are <code>IODev</code>, <code>readOnly</code>, <code>disable</code>, <code>dimRate</code>, <code>diagnostics</code>
+settings are <code>IODev</code>, <code>readOnly</code>, <code>disable</code>, <code>renameWithRoot</code>, <code>dimRate</code>, <code>diagnostics</code>
 and <code>rawReadings</code>. Device limits are readings, not configurable
 attributes.</p>
 <ul>
@@ -3291,6 +3685,21 @@ attributes.</p>
       specific to their server. Moving a root to another IO resets its state to
       unknown until that server reports availability. An occupied target ID
       is rejected. Each endpoint retains its own IODev assignment.</li>
+  <li><a id="MATTERDevice-attr-renameWithRoot"></a><b>renameWithRoot (0/1):</b>
+      Default <code>1</code>, endpoints greater than 0 only. Normal FHEM
+      <code>rename</code> of a root renames its unprotected endpoints to
+      <code>&lt;newRootName&gt;_EP&lt;endpoint_id&gt;</code>, including individually
+      named endpoints. Set <code>0</code> on an endpoint to preserve its name.
+      Direct endpoint rename affects only that endpoint and does not change
+      this attribute. Setting or deleting the attribute never renames a device;
+      deletion restores the default. IODev and node ID determine membership.
+      All endpoint targets are checked first. On a conflict, no endpoint is
+      renamed and the log identifies the target; the root keeps its new name.
+      FHEM calls RenameFn after renaming the root and ignores its return value;
+      this is not an atomic group transaction. Unexpected failures during
+      native endpoint callbacks can stop an already started sequence.
+      Attributes, Matter IDs and physical readings are retained. Hardware
+      validation: <strong>untested</strong>.</li>
   <li><a id="MATTERDevice-attr-disable"></a><b>disable (0/1):</b>
       Default <code>0</code>, endpoints greater than 0 only. With <code>1</code>,
       block endpoint commands including getConfig, values, capability updates,
@@ -3372,7 +3781,7 @@ Targets are not current positions.</li>
 <li>Thermostats show reported mode, measured temperature and the heating/cooling
 setpoints appropriate to that mode; auto shows both. Fans show reported
 fanMode and actual fanPct, never the requested percent as an actual value.</li>
-<li>Smoke/CO alarms use the already decoded <code>alarmExpressedState</code>
+<li>Smoke/CO alarms use the already decoded <code>alarm</code>
 reading (normal, smoke_alarm, co_alarm, battery_alert, testing, hardware_fault,
 end_of_service, interconnect_smoke, interconnect_co). Air-quality sensors use
 the already readable <code>airQuality</code> reading (unknown, good, fair, moderate,
@@ -3383,8 +3792,8 @@ is inferred. Electrical sensors prefer power (W), then energy (kWh), voltage
 <li>Switch/button endpoints show their own last event as <code>last: short</code>
 etc.; repeats still emit separate button events. Controller types are not
 assumed to be lamps. On/Off sensors use their own reported state or a neutral
-boolean 0/1. Structural and unknown types retain an existing state or show
-unknown; Flow Sensor 0x0306 currently has only a label and shows unknown.</li>
+boolean 0/1. Pure Aggregator/Bridged Node types show online/offline/unknown;
+other structural and unknown types retain an existing state or show unknown; Flow Sensor 0x0306 currently has only a label and shows unknown.</li>
 </ul>
 <p>For multi-type endpoints priority is alarm, leak, rain, lock, covering,
 thermostat, fan, lights/plugs, contact, occupancy, On/Off sensor, buttons,
@@ -3405,7 +3814,7 @@ untested</strong>; actual local FHEM/FHEMWEB tests use synthetic reports.</p>
 <tr><td>brightness</td><td>Measured illuminance in lux, using the logarithmic conversion.</td></tr>
 <tr><td>pct / tilt for coverings</td><td>Lift percent open (100=open, 0=closed) / native tilt percent. Fine reports take precedence.</td></tr>
 <tr><td>state for locks</td><td>not_fully_locked / locked / unlocked / unlatched; native state events. Door contact is separate.</td></tr>
-<tr><td>frequency</td><td>Measured electrical frequency in Hz (native mHz divided by 1000).</td></tr>
+<tr><td>frequency</td><td>Measured electrical frequency in Hz with exactly three decimal places (native mHz divided by 1000).</td></tr>
 <tr><td>levelFrequency</td><td>Independent LevelControl frequency in native units, with matching setter; minFrequency/maxFrequency are its limits.</td></tr>
 </table>
 <p>The covering pct setter uses percent open as well: 25 sends native
@@ -3569,12 +3978,40 @@ on a child endpoint has no effect.</p>
 <tr><td><code>threadRole</code></td><td>Reported routing role: <code>unspecified</code>, <code>unassigned</code>, <code>sleepy_end_device</code>, <code>end_device</code>, <code>reed</code>, <code>router</code> or <code>leader</code>.</td></tr>
 <tr><td><code>threadDeviceType</code></td><td>Derived from the role: <code>MTD</code> (Minimal Thread Device) for sleepy end devices; <code>MTD or FTD</code> for end devices; <code>FTD</code> (Full Thread Device) for REED, router and leader. This is not a separate device-type report.</td></tr>
 <tr><td><code>threadNetwork</code></td><td>Reported Thread network name.</td></tr>
+<tr><td><code>threadExtAddress</code></td><td>Own Thread extended address as 16 lowercase hex digits, from the operational Thread interface hardware address or Thread diagnostics ExtAddress. Conflicting interface addresses yield <code>unknown</code>.</td></tr>
+<tr><td><code>threadRloc16</code></td><td>Own reported 16-bit routing locator, as a decimal number. May change with the network topology; not a durable device identifier.</td></tr>
 <tr><td><code>threadNeighbors</code></td><td>Number of entries in the reported neighbor table, including children. The displayed list can contain fewer entries.</td></tr>
-<tr><td><code>threadNeighborList</code></td><td>Up to 16 neighbors with usable RSSI, strongest first, with extended address, child/router label and RSSI in dBm; at most 600 characters. <code>none</code> means no usable entries in that report. The module labels every non-child as <code>router</code>.</td></tr>
+<tr><td><code>threadNeighborList</code></td><td>Up to 16 neighbors with usable RSSI, strongest first, with hex extended address (or uniquely resolved FHEM root name), child/router/parent label and RSSI in dBm; at most 600 characters. <code>none</code> means no usable entries in that report. Other non-child entries retain the <code>router</code> label.</td></tr>
 <tr><td><code>rssi</code></td><td>Strongest usable RSSI among neighbors not marked as children, in dBm. For each neighbor, average RSSI is preferred; last RSSI is used only if the average is absent/null. This does not identify the selected parent or the route used by a command.</td></tr>
 <tr><td><code>lqi</code></td><td>Reported link quality of the same neighbor selected for <code>rssi</code>, if supplied as 0&ndash;3; higher values indicate better quality. It is not selected independently from the strongest RSSI.</td></tr>
 <tr><td><code>wifiRssi</code></td><td>Reported Wi-Fi RSSI in dBm, when Wi-Fi diagnostics are available.</td></tr>
 </table>
+<p>The root detail page adds a <b>Thread neighbors</b> table only while
+<code>diagnostics=1</code> and usable runtime neighbor data is available.
+Known root names link to their native FHEMWEB detail pages; unknown or
+ambiguous addresses remain plain text. Role/parent and RSSI appear alongside.
+Both tables retain the theme's full-width frame; data columns stay compact
+and an empty trailing column absorbs the remaining width.
+The existing endpoint table remains available independently. This table is
+rendered on page load/reload, without polling or automatic refresh. The
+<code>threadNeighborList</code> reading remains plain text. Turning diagnostics
+off hides the table on the next page load, while saved readings remain.</p>
+<p>Neighbor names require accepted identity reports on both roots with
+<code>diagnostics=1</code>, the same IODev and the same reported Thread
+ExtendedPanId. Network names alone do not identify a Thread network. Unknown,
+ambiguous, offline or unreported peers keep their hex address. A Border Router
+without a known Matter root is not automatically named. Later metadata,
+root rename, deletion and identity changes reformat cached neighbor lists;
+this can advance the list timestamp without a new neighbor report.</p>
+<p>For <code>sleepy_end_device</code>, <code>end_device</code> and
+<code>reed</code> in a valid child Rloc16, exactly one non-child neighbor with
+the matching parent-router Rloc16 is labeled <code>parent</code>. Missing or
+ambiguous data creates no parent label. Routers and leaders have no parent
+label; next hops depend on the destination. RSSI/LQI selection remains
+independent of parent marking. No route of a particular command is inferred.
+Runtime topology is discarded on IO loss, offline, identity or network change,
+and disabling diagnostics. Saved readings alone are not used for resolution.
+See <a href="https://github.com/Flachzange/fhem-matter-fork/blob/main/docs/thread-neighbors.md">protocol evidence and limits</a>.</p>
 <p>Enabling the attribute sends no request and does not replay previously
 received data. Updates use subsequent accepted server reports or snapshots;
 the device/server determines which attributes arrive and when. Normal offline
@@ -3638,11 +4075,11 @@ Functional endpoints are grouped by their single non-structural Matter
 <code>Descriptor.DeviceTypeList</code> type (for example
 <code>On/Off light</code>, <code>Electrical Sensor</code>, or
 <code>Smoke CO Alarm</code>). Endpoints with only structural types (such as
-Aggregator and Bridged Node) use <code>Matter Infrastruktur</code>.
+Aggregator and Bridged Node) use <code>Matter Infrastructure</code>.
 Additional structural types such as Power Source and OTA Requestor are ignored
 when a functional type is present. Unknown IDs use hexadecimal labels.
 Multiple distinct functional types do not cause an arbitrary group choice.
-Existing root groups are preserved. An endpoint group can follow a changed device type if its current name exactly matches a known type label, <code>Matter Infrastruktur</code>, or <code>0x</code> followed by four to eight uppercase hexadecimal digits. This also applies to manually assigned matching names. Other existing groups, including <code>Node 4 (matterServer)</code>, are preserved. The root detail view links to its
+Existing root groups are preserved. An endpoint group can follow a changed device type if its current name exactly matches a known type label, <code>Matter Infrastructure</code>, or <code>0x</code> followed by four to eight uppercase hexadecimal digits. This also applies to manually assigned matching names. Other existing groups, including <code>Node 4 (matterServer)</code>, are preserved. The root detail view links to its
 endpoints, even after renaming.</p>
 <p>Only newly autocreated nodes/endpoints are assigned to room <code>Matter</code>.
 Decommissioned devices are retained in FHEM rather than automatically deleted.</p>
@@ -3653,6 +4090,10 @@ Decommissioned devices are retained in FHEM rather than automatically deleted.</
 
 <a id="MATTERDevice" name="MATTERDevice"></a>
 <h3>MATTERDevice</h3>
+<p>Das Internal <code>FVERSION</code> zeigt an jedem Root und Endpunkt die Version
+des geladenen MATTERDevice-Moduls, auch bei Offline-Geräten. Alle Instanzen
+verwenden denselben Modulcode und dieselbe Version. Das MATTER-IO hat eine
+eigene Modulversion; <code>firmwareVersion</code> beschreibt separat das physische Gerät.</p>
 <p>Ein MATTERDevice repräsentiert einen Matter-Knoten (Root-Endpunkt 0) oder einen
 seiner weiteren Endpunkte. Über das zugeordnete MATTER-IO-Device empfängt es
 Attributänderungen und sendet unterstützte Befehle. Ein Set-Befehl setzt
@@ -3669,7 +4110,7 @@ den gespeicherten Anzeigestatus wiederherstellen kann.</p>
   <li><b>Set:</b> Abhängig von den Fähigkeiten z. B. <code>on</code>,
       <code>off</code>, <code>brightness</code>, <code>ct</code>,
       <code>rgb</code>, <code>getConfig</code> und weitere Gerätebefehle.</li>
-  <li><b>Attribute:</b> <code>IODev</code>, Endpunkt-<code>readOnly</code> / <code>disable</code>, optionale
+  <li><b>Attribute:</b> <code>IODev</code>, Endpunkt-<code>readOnly</code> / <code>disable</code> / <code>renameWithRoot</code>, optionale
       <code>diagnostics</code> / <code>rawReadings</code>,
       <code>dimRate</code>. Gerätegrenzwerte werden als Readings gemeldet.
       Set-Befehle richten sich nach gemeldeten Matter-Fähigkeiten,
@@ -3726,16 +4167,32 @@ modelliert die Wiederherstellung.</p></li>
       das Reading beim Neustart wieder her; die Typanzeige und die automatische
       Gruppierung benötigen dafür keine neue Serververbindung. Ungültige oder
       fehlende Descriptor-Updates überschreiben die gespeicherten IDs nicht.</li>
-  <li><b>Readings model und available:</b> Das am Root über BasicInformation
-      ermittelte <code>model</code> und die Node-weite Erreichbarkeit
-      <code>available</code> werden bei bekannten Werten an die Endpunkte
-      weitergegeben. <code>available=true/false</code> beschreibt die
-      Erreichbarkeit des Knotens, nicht die Funktion einzelner Endpunkte.
-      Unveränderte Werte erzeugen keine weiteren Endpoint-Events.</li>
-  <li><b>Reading associatedWith:</b> Endpunkte verlinken ihren aktuellen
-      Root-Knoten über FHEMs nativen Bereich <code>Probably associated with</code>.
-      Manuell ergänzte Zuordnungen bleiben erhalten. Beim Umbenennen des Roots
-      aktualisiert FHEM die Referenz automatisch; zusätzliches HTML ist nicht nötig.</li>
+  <li><b>Reading deviceTypes:</b> Alle gemeldeten Gerätetypen als lesbare Namen,
+      einschließlich Strukturtypen (<code>Power Source</code>,
+      <code>OTA Requestor</code>, <code>OTA Provider</code>); unbekannte IDs bleiben
+      hexadezimal sichtbar. Die Namen beschreiben Gerätetypen, kein verfügbares Firmwareupdate.</li>
+  <li><b>Readings model und available:</b> Das bekannte Root-Modell wird gespiegelt.
+      Gewöhnliche Endpunkte folgen der Node-Erreichbarkeit. Überbrückte Geräte
+      und ihre Funktionsendpunkte kombinieren diese mit <code>Reachable</code>
+      jedes übergeordneten Bridged Node (Cluster 57, Attribut 17): false, sobald
+      eine Ebene offline ist; true nur bei durchgehend bekannter Erreichbarkeit,
+      sonst unknown. Bei false/unknown bleiben physische Werte erhalten;
+      Struktur, Typen und Erreichbarkeit werden weiter verarbeitet.
+      Nach IO-Abbruch oder Root-offline ist frische Bridged-Erreichbarkeit nötig.</li>
+  <li><b>Internal parentEndpoint / Reading associatedWith:</b> Descriptor
+      <code>PartsList</code> bestimmt den eindeutigen direkten Elternendpoint,
+      auch bei vollständigen Nachfahrenlisten. Fehlende/mehrdeutige Eltern
+      bleiben ungesetzt. <code>device</code> nennt weiterhin den Root.
+      Endpunkte verlinken Root und direkten Elternendpoint über die native
+      FHEMWEB-Navigation. Andere Benutzerlinks bleiben erhalten; natives Rename
+      aktualisiert die Namen ohne weitere Umbenennungskaskade. Das versteckte
+      <code>.matterParent</code> speichert ausschließlich die numerische,
+      moduleigene Elternverknüpfung zur Bereinigung bei Strukturwechsel/Neustart.</li>
+  <li><b>Bridge-Endpoint-Verhalten:</b> Hardware <strong>ungetestet</strong>.
+      Reine Aggregator-/Bridged-Node-Endpunkte zeigen online/offline/unknown;
+      funktionale Begleittypen behalten ihre physische Anzeige und Gruppierung.
+      Explizites stateFormat hat Vorrang. Keine neuen Attribute, Timer oder
+      Polling; getConfig liest PartsList und Reachable des Endpunkts mit.</li>
   <li>Set-Befehle mit <code>noArg</code> weisen zusätzliche Argumente vor dem Versand ab.</li>
   <li><b>Capabilities:</b> Cluster-Befehle wie on und identify erfordern einen passenden Eintrag in
       der <code>AcceptedCommandList</code> des jeweiligen Endpunkts sowie
@@ -3751,7 +4208,7 @@ modelliert die Wiederherstellung.</p></li>
 <p>Ein Wechsel der IO-Instanz oder Matter-IDs entwertet alte Capabilities, Firmwareangebote und steuerungsrelevante Metadaten (Gerätetypen, ICD-Freigaben, Software-/Spezifikationsversion und Grenzen). Andere gespeicherte physische Readings und lokale Attribute bleiben erhalten. Rename und unveränderte DEF-Bestätigung erhalten die Identität; ein belegtes Root-Ziel wird vor der Änderung abgewiesen.</p>
 <h4>Attribute</h4>
 <p>Bei Auswahl eines Attributs in FHEMWEB erscheint dessen Beschreibung.
-Aktive Geräteeinstellungen sind <code>IODev</code>, <code>readOnly</code>, <code>disable</code>, <code>dimRate</code>,
+Aktive Geräteeinstellungen sind <code>IODev</code>, <code>readOnly</code>, <code>disable</code>, <code>renameWithRoot</code>, <code>dimRate</code>,
 <code>diagnostics</code> und <code>rawReadings</code>. Gerätegrenzen sind
 Readings und keine konfigurierbaren Attribute.</p>
 <ul>
@@ -3763,6 +4220,21 @@ Readings und keine konfigurierbaren Attribute.</p>
       gelten jeweils nur innerhalb ihres Servers. Nach dem Wechsel eines Roots
       bleibt sein Zustand unknown, bis der neue Server die Erreichbarkeit meldet.
       Eine belegte Ziel-ID wird abgewiesen. Endpunkte behalten ihr eigenes IODev.</li>
+  <li><a id="MATTERDevice-attr-renameWithRoot"></a><b>renameWithRoot (0/1):</b>
+      Standard <code>1</code>, nur an Endpunkten größer 0. Normales FHEM-
+      <code>rename</code> des Roots benennt seine ungeschützten Endpunkte in
+      <code>&lt;neuerRootname&gt;_EP&lt;endpoint_id&gt;</code> um, auch individuell
+      benannte Endpunkte. Mit <code>0</code> behält der Endpunkt seinen Namen.
+      Direktes Endpunkt-Rename ändert nur diesen Endpunkt und setzt das Attribut
+      nicht automatisch. Setzen oder Löschen benennt kein Gerät um; Löschen
+      stellt den Standard wieder her. IODev und Node-ID bestimmen die Zugehörigkeit.
+      Alle Endpunkt-Zielnamen werden vorab geprüft. Bei einem Konflikt bleibt
+      jeder Endpunkt unverändert; das Log nennt den Zielnamen. Der Root behält
+      seinen neuen Namen. FHEM ruft RenameFn erst nach dem Root-Rename auf und
+      ignoriert dessen Rückgabewert; dies ist keine atomare Gruppentransaktion.
+      Unerwartete Fehler während nativer Endpunkt-Callbacks können eine bereits
+      gestartete Folge abbrechen. Attribute, Matter-IDs und physische Readings
+      bleiben erhalten. Hardwareprüfung: <strong>ungetestet</strong>.</li>
   <li><a id="MATTERDevice-attr-disable"></a><b>disable (0/1):</b>
       Standard <code>0</code>, nur an Endpunkten größer 0. Mit <code>1</code>
       Endpunktbefehle einschließlich getConfig, Werte, Capability-Updates,
@@ -3851,7 +4323,7 @@ Zielpositionen sind keine Istpositionen.</li>
 Heiz-/Kühlsollwerte, bei auto beide. Lüfter zeigen fanMode und gemeldetes
 fanPct; der angeforderte Soll-Prozentwert ersetzt keinen Istwert.</li>
 <li>Rauch-/CO-Melder verwenden das bereits übersetzte Reading
-<code>alarmExpressedState</code> (normal, smoke_alarm, co_alarm, battery_alert,
+<code>alarm</code> (normal, smoke_alarm, co_alarm, battery_alert,
 testing, hardware_fault, end_of_service, interconnect_smoke, interconnect_co).
 Luftqualität verwendet
 das bereits sprechende Reading <code>airQuality</code> (unknown, good, fair,
@@ -3862,8 +4334,8 @@ Energie (kWh), Spannung (V) und Strom (A).</li>
 <li>Taster zeigen das eigene letzte Ereignis, z. B. <code>last: short</code>;
 Wiederholungen bleiben separate button-Events. Steuergeräte werden nicht als
 Leuchten behandelt. On/Off-Sensoren verwenden ihren eigenen gemeldeten state
-oder neutral 0/1. Strukturelle und unbekannte Typen behalten vorhandenes state
-oder zeigen unknown; Flow Sensor 0x0306 besitzt bisher nur einen Typnamen und
+oder neutral 0/1. Reine Aggregator-/Bridged-Node-Typen zeigen online/offline/unknown;
+andere strukturelle und unbekannte Typen behalten vorhandenes state oder zeigen unknown; Flow Sensor 0x0306 besitzt bisher nur einen Typnamen und
 zeigt unknown.</li>
 </ul>
 <p>Bei mehreren Typen gilt: Alarm, Wasserleck, Regen, Schloss, Jalousie,
@@ -3886,7 +4358,7 @@ mit echtem FHEM/FHEMWEB verwendet synthetische Meldungen.</p>
 <tr><td>brightness</td><td>Gemessene Helligkeit in Lux, mit logarithmischer Umrechnung.</td></tr>
 <tr><td>pct / tilt bei Jalousien</td><td>Lift-Prozent offen (100=offen, 0=geschlossen) / native Tilt-Prozent. Feine Meldungen haben Vorrang.</td></tr>
 <tr><td>state bei Schlössern</td><td>not_fully_locked / locked / unlocked / unlatched; native state-Events. Türkontakt bleibt getrennt.</td></tr>
-<tr><td>frequency</td><td>Gemessene elektrische Frequenz in Hz (native mHz geteilt durch 1000).</td></tr>
+<tr><td>frequency</td><td>Gemessene elektrische Frequenz in Hz mit genau drei Nachkommastellen (native mHz geteilt durch 1000).</td></tr>
 <tr><td>levelFrequency</td><td>Unabhängige LevelControl-Frequenz in nativer Einheit samt Setter; minFrequency/maxFrequency sind ihre Grenzen.</td></tr>
 </table>
 <p>Auch der Jalousie-pct-Setter verwendet Prozent offen: 25 sendet nativ
@@ -4063,12 +4535,43 @@ an einem Kind-Endpunkt hat keine Wirkung.</p>
 <tr><td><code>threadRole</code></td><td>Gemeldete Routing-Rolle: <code>unspecified</code>, <code>unassigned</code>, <code>sleepy_end_device</code>, <code>end_device</code>, <code>reed</code>, <code>router</code> oder <code>leader</code>.</td></tr>
 <tr><td><code>threadDeviceType</code></td><td>Aus der Rolle abgeleitet: <code>MTD</code> (Minimal Thread Device) für Sleepy End Devices; <code>MTD or FTD</code> für End Devices; <code>FTD</code> (Full Thread Device) für REED, Router und Leader. Keine separate Gerätetypmeldung.</td></tr>
 <tr><td><code>threadNetwork</code></td><td>Gemeldeter Name des Thread-Netzes.</td></tr>
+<tr><td><code>threadExtAddress</code></td><td>Eigene Thread-Extended-Address als 16 kleine Hexziffern, aus der Hardwareadresse der aktiven Thread-Schnittstelle oder Thread-Diagnose ExtAddress. Widersprüchliche Schnittstellenadressen ergeben <code>unknown</code>.</td></tr>
+<tr><td><code>threadRloc16</code></td><td>Eigener gemeldeter 16-Bit-Routing-Locator als Dezimalzahl. Kann sich mit der Netztopologie ändern; keine dauerhafte Gerätekennung.</td></tr>
 <tr><td><code>threadNeighbors</code></td><td>Anzahl der Einträge in der gemeldeten Nachbartabelle einschließlich Children. Die dargestellte Liste kann weniger Einträge enthalten.</td></tr>
-<tr><td><code>threadNeighborList</code></td><td>Bis zu 16 Nachbarn mit verwertbarem RSSI, absteigend nach Signalstärke, mit Extended Address, Child-/Router-Kennzeichnung und RSSI in dBm; höchstens 600 Zeichen. <code>none</code> bedeutet keine verwertbaren Einträge in dieser Meldung. Das Modul bezeichnet jeden Nicht-Child als <code>router</code>.</td></tr>
+<tr><td><code>threadNeighborList</code></td><td>Bis zu 16 Nachbarn mit verwertbarem RSSI, absteigend nach Signalstärke, mit Hex-Extended-Address (oder eindeutig zugeordnetem FHEM-Root-Namen), Child-/Router-/Parent-Kennzeichnung und RSSI in dBm; höchstens 600 Zeichen. <code>none</code> bedeutet keine verwertbaren Einträge in dieser Meldung. Übrige Nicht-Child-Einträge behalten die Kennzeichnung <code>router</code>.</td></tr>
 <tr><td><code>rssi</code></td><td>Stärkster verwertbarer RSSI unter den nicht als Child markierten Nachbarn, in dBm. Je Nachbar wird der Durchschnitts-RSSI bevorzugt; nur bei fehlendem/null Durchschnitt wird der letzte RSSI verwendet. Daraus lässt sich weder der gewählte Parent noch der Übertragungsweg eines Befehls bestimmen.</td></tr>
 <tr><td><code>lqi</code></td><td>Gemeldete Verbindungsqualität desselben für <code>rssi</code> gewählten Nachbarn, sofern als 0&ndash;3 geliefert; höhere Werte bedeuten bessere Qualität. Keine vom stärksten RSSI unabhängige Auswahl.</td></tr>
 <tr><td><code>wifiRssi</code></td><td>Gemeldeter WLAN-RSSI in dBm, sofern WLAN-Diagnosedaten verfügbar sind.</td></tr>
 </table>
+<p>Die Root-Detailseite ergänzt eine Tabelle <b>Thread neighbors</b> nur bei
+<code>diagnostics=1</code> und verfügbaren verwertbaren Laufzeit-Nachbardaten.
+Bekannte Root-Namen verlinken ihre native FHEMWEB-Detailseite; unbekannte oder
+mehrdeutige Adressen bleiben einfacher Text. Rolle/Parent und RSSI stehen
+daneben. Beide Tabellen behalten den seitenbreiten Theme-Rahmen; die
+Datenspalten bleiben kompakt und eine leere Restspalte nimmt rechts den
+übrigen Platz auf. Die vorhandene Endpoint-Tabelle bleibt davon unabhängig verfügbar.
+Die Tabelle wird beim Laden/Neuladen der Seite gerendert, ohne Polling oder
+automatische Aktualisierung. Das Reading <code>threadNeighborList</code>
+bleibt Klartext. Abschalten der Diagnose blendet die Tabelle beim nächsten
+Seitenaufruf aus; gespeicherte Readings bleiben erhalten.</p>
+<p>Nachbarnamen erfordern akzeptierte Identitätsmeldungen an beiden Roots mit
+<code>diagnostics=1</code>, demselben IODev und derselben gemeldeten Thread-
+ExtendedPanId. Der Netzwerkname allein identifiziert kein Thread-Netz.
+Unbekannte, mehrdeutige, offline oder noch nicht gemeldete Nachbarn behalten
+ihre Hexadresse. Ein Border Router ohne bekanntes Matter-Root wird nicht
+automatisch benannt. Spätere Metadaten, Root-Rename, Löschen und
+Identitätsänderungen formatieren gespeicherte Nachbarlisten neu; dabei kann
+sich der Listenzeitstempel ohne neue Nachbarmeldung ändern.</p>
+<p>Bei <code>sleepy_end_device</code>, <code>end_device</code> und
+<code>reed</code> mit gültiger Child-Rloc16 wird genau ein Nicht-Child-Nachbar
+mit passender Parent-Router-Rloc16 als <code>parent</code> gekennzeichnet.
+Fehlende oder mehrdeutige Daten erzeugen keine Parent-Kennzeichnung.
+Router und Leader erhalten keine Parent-Markierung; der nächste Hop hängt
+vom Ziel ab. Die RSSI-/LQI-Auswahl bleibt unabhängig von der Parent-Markierung.
+Der Weg eines konkreten Befehls wird nicht abgeleitet. Laufzeitdaten werden
+bei IO-Verlust, offline, Identitäts-/Netzwechsel und abgeschalteter Diagnose
+verworfen. Gespeicherte Readings allein dienen nicht zur Zuordnung.
+Siehe <a href="https://github.com/Flachzange/fhem-matter-fork/blob/main/docs/thread-neighbors.md">Protokollbelege und Grenzen</a>.</p>
 <p>Das Einschalten sendet keine Abfrage und verarbeitet bereits empfangene
 Daten nicht erneut. Aktualisierungen nutzen anschließend akzeptierte
 Servermeldungen oder Snapshots; Gerät und Server bestimmen Datenumfang und
@@ -4136,11 +4639,11 @@ Funktionale Endpunkte werden nach ihrem eindeutigen, nicht-strukturellen
 Matter-Gerätetyp aus <code>Descriptor.DeviceTypeList</code> gruppiert
 (z. B. <code>On/Off light</code>, <code>Electrical Sensor</code> oder
 <code>Smoke CO Alarm</code>). Rein strukturelle Endpunkte wie
-Aggregator und Bridged Node erhalten <code>Matter Infrastruktur</code>.
+Aggregator und Bridged Node erhalten <code>Matter Infrastructure</code>.
 Zusätzliche strukturelle Typen wie Power Source oder OTA Requestor werden
 bei vorhandener Gerätefunktion ignoriert. Unbekannte Typ-IDs erscheinen
 hexadezimal. Bei mehreren funktionalen Typen wird keine willkürliche
-Auswahl getroffen. Bestehende Root-Gruppen bleiben erhalten. Eine Endpunktgruppe kann einem geänderten Gerätetyp folgen, wenn ihr Name exakt einem bekannten Typnamen, <code>Matter Infrastruktur</code> oder <code>0x</code> mit vier bis acht hexadezimalen Ziffern (A–F in Großschrift) entspricht. Das gilt auch bei manueller Vergabe dieser Namen. Andere bestehende Gruppen wie <code>Node 4 (matterServer)</code> bleiben erhalten. Die Root-Detailansicht verlinkt die Endpunkte.</p>
+Auswahl getroffen. Bestehende Root-Gruppen bleiben erhalten. Eine Endpunktgruppe kann einem geänderten Gerätetyp folgen, wenn ihr Name exakt einem bekannten Typnamen, <code>Matter Infrastructure</code> oder <code>0x</code> mit vier bis acht hexadezimalen Ziffern (A–F in Großschrift) entspricht. Das gilt auch bei manueller Vergabe dieser Namen. Andere bestehende Gruppen wie <code>Node 4 (matterServer)</code> bleiben erhalten. Die Root-Detailansicht verlinkt die Endpunkte.</p>
 <p>Nur neu automatisch erzeugte Geräte werden dem Raum <code>Matter</code>
 zugeordnet. Entfernte Geräte bleiben in FHEM erhalten.</p>
 

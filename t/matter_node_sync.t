@@ -56,7 +56,14 @@ sub RemoveInternalTimer {
 }
 sub InternalTimer { push @timers, { at => $_[0], callback => $_[1], owner => $_[2] }; }
 my $mock_time = 1;
-sub gettimeofday { return $mock_time; }
+# Time::HiRes, imported by fhem.pl, returns (seconds, microseconds) in list
+# context. A scalar-only stub hides shifted keys in anonymous hashes.
+sub gettimeofday { return wantarray ? (int($mock_time), 0) : $mock_time; }
+my @odd_hash_warnings;
+$SIG{__WARN__} = sub {
+    push @odd_hash_warnings, $_[0] if $_[0] =~ /Odd number of elements/;
+    warn $_[0];
+};
 # fhem.pl TimeNow returns local wall-clock time in this format. Keep the
 # clock deterministic so repeated unchanged messages can advance reception.
 sub TimeNow { return sprintf('2026-11-18 12:00:%02d', $mock_time % 60); }
@@ -181,6 +188,7 @@ sub CommandDelete {
 
 # Model the relevant fhem.pl CommandRename side effect: existing
 # associatedWith readings automatically follow a renamed device.
+sub goodDeviceName { return $_[0] && $_[0] =~ /^[a-z0-9._]*$/i; }
 sub CommandRename {
     my (undef, $command) = @_;
     my ($old, $new) = split /\s+/, $command;
@@ -198,6 +206,11 @@ sub CommandRename {
         $links =~ s/\b\Q$old\E\b/$new/;
         # FHEM uses setReadingsVal here, which does not publish an event.
         $device->{READINGS}{associatedWith}{VAL} = $links;
+    }
+    # Core publishes global RENAMED after RenameFn and association rewrites.
+    for my $device (values %defs) {
+        MATTERDevice_Notify($device, {NAME => 'global', CHANGED => ["RENAMED $old $new"]})
+            if ($device->{TYPE} // '') eq 'MATTERDevice';
     }
     return undef;
 }
@@ -463,6 +476,8 @@ my $association_writes = $bulk_writes{$child->{NAME}}{associatedWith};
 MATTER_ProcessNode($defs{ioA}, node(42, 'Repeated with user links'));
 is($bulk_writes{$child->{NAME}}{associatedWith}, $association_writes,
    'multiple existing associatedWith entries do not trigger repeated events');
+is(CommandAttr(undef, "$child->{NAME} renameWithRoot 0"), undef,
+   'existing fixture explicitly preserves its individually named endpoint');
 is(CommandRename(undef, 'MATTER_Hall_Light ManuallyRenamedRoot'), undef,
    'FHEM root rename succeeds without changing Matter IDs');
 is(ReadingsVal($child->{NAME}, 'associatedWith', ''),
@@ -1287,7 +1302,7 @@ MATTER_ProcessNode($defs{ioA}, {
 });
 my $types_root = $defs{MATTER_TypeDisplay};
 my $type_html = MATTERDevice_FWDetail('WEB', 'MATTER_TypeDisplay', 'Matter');
-like($type_html, qr/<tr><td>EP<\/td><td>Type<\/td><td>FHEM device<\/td><\/tr>/,
+like($type_html, qr/<tr\b[^>]*><td>EP<\/td><td>Type<\/td><td>FHEM device<\/td>/,
      'compact column labels use regular table cells');
 unlike($type_html, qr/<th(?:\s|>)/i, 'endpoint overview does not use styled header cells');
 like($type_html, qr/<td>1<\/td><td>On\/Off<\/td>/,
@@ -1509,9 +1524,9 @@ MATTER_ProcessNode($defs{ioA}, {
 });
 is($attr{MATTER_Bridge_grouping}{group}, 'Matter Nodes',
    'bridge root uses administrative root group');
-is($attr{MATTER_Bridge_grouping_EP1}{group}, 'Matter Infrastruktur',
+is($attr{MATTER_Bridge_grouping_EP1}{group}, 'Matter Infrastructure',
    'Aggregator has a structural grouping');
-is($attr{MATTER_Bridge_grouping_EP10}{group}, 'Matter Infrastruktur',
+is($attr{MATTER_Bridge_grouping_EP10}{group}, 'Matter Infrastructure',
    'Bridged Node has a structural grouping');
 is($attr{MATTER_Bridge_grouping_EP11}{group}, 'On/Off plug-in unit',
    'bridge actuator remains a functional plug');
@@ -1528,9 +1543,9 @@ is($attr{MATTER_Bridge_grouping_EP10}{group}, 'Node 190 (ioA)',
 delete $attr{MATTER_Bridge_grouping_EP1}{group};
 delete $attr{MATTER_Bridge_grouping_EP10}{group};
 MATTER_ProcessNode($defs{ioA}, { node_id => 190, name => 'Bridge grouping' });
-is($attr{MATTER_Bridge_grouping_EP1}{group}, 'Matter Infrastruktur',
+is($attr{MATTER_Bridge_grouping_EP1}{group}, 'Matter Infrastructure',
    'missing Aggregator group is initialized from stored type');
-is($attr{MATTER_Bridge_grouping_EP10}{group}, 'Matter Infrastruktur',
+is($attr{MATTER_Bridge_grouping_EP10}{group}, 'Matter Infrastructure',
    'missing Bridged Node group is initialized from stored type');
 
 
@@ -2938,14 +2953,14 @@ subtest 'Issue #35 passive diagnostics and raw boundaries' => sub {
         is(ReadingsVal($root, 'wifiRssi', ''), -47, 'invalid RSSI preserves last valid report');
     }
     is(ReadingsVal('MATTER_DiagSecond', 'wifiRssi', ''), -63, 'other IO retains snapshot RSSI');
-    my @rows = map { {extAddress => "n$_", averageRssi => -$_, isChild => JSON::false} } 1..17;
+    my @rows = map { {extAddress => $_, averageRssi => -$_, isChild => JSON::false} } 1..17;
     $report->('0/53/7', [reverse @rows]);
     is(ReadingsVal($root, 'threadNeighbors', -1), 17, 'count includes all neighbors');
-    is(ReadingsVal($root, 'threadNeighborList', ''), join(', ', map {"n$_ (router, -$_ dBm)"} 1..16),
+    is(ReadingsVal($root, 'threadNeighborList', ''), substr(join(', ', map {sprintf("%016x (router, -%d dBm)", $_, $_)} 1..16), 0, 600),
        'list contains exactly the strongest sixteen in signal order');
-    my @long = map { {extAddress => 'a' x 24, averageRssi => -$_} } 1..16;
+    my @long = map { {extAddress => '18446744073709551615', averageRssi => -$_} } 1..16;
     $report->('0/53/7', \@long);
-    is(length(ReadingsVal($root, 'threadNeighborList', '')), 600, 'formatted list capped at 600 characters');
+    cmp_ok(length(ReadingsVal($root, 'threadNeighborList', '')), '<=', 600, 'hex neighbor list respects the character bound');
     $report->('0/53/7', [($rows[0]) x 256]);
     is(ReadingsVal($root, 'threadNeighbors', -1), 256, '256 rows accepted');
     my $list = ReadingsVal($root, 'threadNeighborList', '');
@@ -3185,6 +3200,12 @@ subtest 'Issue 36 OTA eligibility and install lifecycle' => sub {
     is($set->($install), undef, 'install sent');
     like($set->($install), qr/Unknown argument/, 'double install rejected');
     ok(!$can->($root, $check), 'another check cannot replace active install target');
+    my $install_id = $requests[-1]{message_id};
+    $io->{helper}{pending_command}{$install_id}{started_at} = gettimeofday() - 299;
+    delete $io->{helper}{pending_pong};
+    MATTER_Heartbeat($io);
+    ok(exists($io->{helper}{pending_command}{$install_id}), 'install keeps its 300 second timeout');
+    is($status->(), 'requested', 'install is not reported as timed out after 299 seconds');
     $timeout->();
     is(scalar(grep {$_->{command} eq 'update_node'} @requests), 1, 'no duplicate or automatic retry');
     $offer->(101);
@@ -5439,6 +5460,21 @@ subtest 'Shared device requests: all setters, independent replies and grouped re
     $reply->($on->{message_id},result => undef);
     is(ReadingsVal($renamed,'lastError',''),'none','response follows the same FHEM device after a rename');
     $defs{$old_name} = delete $defs{$renamed}; $ep{1}{NAME} = $old_name;
+
+    # Root-driven endpoint rename preserves both command and explicit-read owners.
+    ($on) = $send->(1,'on');
+    is(MATTERDevice_Set($ep{1},$ep{1}{NAME},'getConfig'), undef, 'read is pending alongside command before root rename');
+    my $rename_read_id = $sent[-1]{message_id};
+    my $root_name_before = $root->{NAME};
+    is(CommandRename(undef, "$root_name_before RequestMatrixRootRenamed"), undef, 'root rename automatically carries request owner endpoint');
+    is($ep{1}{NAME}, 'RequestMatrixRootRenamed_EP1', 'pending endpoint receives new root prefix');
+    is($io->{helper}{pending_config}{$rename_read_id}{owner}, $ep{1}, 'explicit read retains its original hash owner');
+    $reply->($on->{message_id},result => undef);
+    is(ReadingsVal($ep{1}{NAME},'lastError',''), 'none', 'command reply follows automatic endpoint rename');
+    $reply->($rename_read_id,result => {'1/6/0'=>JSON::true});
+    is(ReadingsVal($ep{1}{NAME},'state',''), 'on', 'pending read applies after automatic endpoint rename');
+    ok(!exists $io->{helper}{pending_config}{$rename_read_id}, 'renamed explicit read retires normally');
+    is(CommandRename(undef, "RequestMatrixRootRenamed $root_name_before"), undef, 'root and endpoint names can be restored normally');
     {
         local $io->{helper}{pending_command} = {map {$_ => 'held test request'} 10000..11023};
         my $before = scalar @sent;
@@ -5457,7 +5493,7 @@ subtest 'Shared device requests: all setters, independent replies and grouped re
     is($group->{remaining},0,'close retires a compound request exactly once');
     like(ReadingsVal($ep{1}{NAME},'lastError',''),qr/interrupted/,'common close reports unknown command outcome');
     ok(!keys %{$io->{helper}{pending_command} // {}},'close leaves no pending command');
-    is(ReadingsVal($ep{1}{NAME},'state',''),'off','all command outcomes preserve actual reported OnOff state');
+    is(ReadingsVal($ep{1}{NAME},'state',''),'on','command outcomes preserve the OnOff state from the explicit read');
     close $peer;
 };
 
@@ -6192,8 +6228,18 @@ subtest 'Issue 91: functional readings and independent sources' => sub {
     }
     $live->(1,144,14,50000);
     $live->(1,8,4,1234);
-    is_deeply([$val->(1,'frequency'),$val->(1,'levelFrequency')],[50,1234],
+    is_deeply([$val->(1,'frequency'),$val->(1,'levelFrequency')],['50.000',1234],
         'electrical hertz and native controlled frequency remain independent');
+    for my $case ([0,'0.000'], [1,'0.001'], [50,'0.050'], [49987,'49.987'],
+                  [50010,'50.010'], [1000000,'1000.000']) {
+        $live->(1,144,14,$case->[0]);
+        is($val->(1,'frequency'),$case->[1],
+            "electrical frequency $case->[0] mHz retains exactly three decimal places");
+    }
+    for my $bad (undef, -1, 1000001, 50000.5, 'invalid', {}, []) {
+        $live->(1,144,14,$bad);
+        is($val->(1,'frequency'),'1000.000','invalid frequency preserves the last valid reading');
+    }
     is(MATTERDevice_Set($ep{1},$ep{1}{NAME},'levelFrequency',2500),undef,'renamed frequency setter works');
     is($sent[-1]{args}{payload}{frequency},2500,'frequency control sends the unscaled LevelControl value');
     like(MATTERDevice_Set($ep{1},$ep{1}{NAME},'frequency',50)//'',qr/Unknown argument/,
@@ -6243,7 +6289,10 @@ subtest 'Issue 91: functional readings and independent sources' => sub {
     # All incoming shapes use the same named/converted values.
     MATTERDevice_Parse($root,encode_json({result=>{'4/1024/0'=>10001,'4/8/0'=>254,'4/144/14'=>60000}}));
     is_deeply([$val->(4,'brightness'),$val->(4,'level'),$val->(4,'pct'),$val->(4,'frequency')],
-        [10,254,100,60],'getConfig shape retains quantities and units');
+        [10,254,100,'60.000'],'getConfig shape retains quantities and units');
+    MATTER_ProcessNode($io,{node_id=>99300,available=>JSON::true,
+        attributes=>{'4/144/14'=>50010}});
+    is($val->(4,'frequency'),'50.010','snapshot uses the same three-decimal frequency formatting');
     MATTER_ProcessNode($io,{node_id=>99300,available=>JSON::true,
         attributes=>{'4/1024/0'=>20001,'4/8/0'=>127}});
     is_deeply([$val->(4,'brightness'),$val->(4,'level'),$val->(4,'pct')],[100,127,50],
@@ -6276,6 +6325,192 @@ subtest 'Issue 91: functional readings and independent sources' => sub {
     is(MATTERDevice_Percentage($ep{4}),undef,'ambiguous old brightness cannot scale a new identity');
 };
 
+subtest 'Issue #106 Thread neighbor identity and parent from accepted reports' => sub {
+    my $io = $defs{ioA};
+    my $timer_count = scalar @timers;
+    my $sends = scalar @sent_requests;
+    my $report = sub {
+        my ($node, $path, $value, $target_io) = @_;
+        MATTER_ParseMessage($target_io // $io, encode_json({event => 'attribute_updated',
+            data => [$node, $path, $value]}));
+    };
+    my $create = sub {
+        my ($node, $name, $target_io) = @_;
+        MATTER_ProcessNode($target_io // $io, {node_id => $node, name => $name,
+            available => JSON::true, attributes => {}});
+        my $root = $defs{"MATTER_$name"};
+        CommandAttr(undef, "$root->{NAME} diagnostics 1");
+        return $root;
+    };
+    my $net = '0x1122334455667788';
+    my $first = $create->(10601, 'ThreadFirst');
+    my $second = $create->(10602, 'ThreadSecond');
+    ok(!defined(MATTERDevice_FWDetail('WEB', $first->{NAME}, 'Matter')), 'root without endpoints or reported neighbors has no empty table');
+    my $list = sub { ReadingsVal($first->{NAME}, 'threadNeighborList', '') };
+    my $rows = [
+        {extAddress => '18446744073709551615', rloc16 => 0x0800, averageRssi => -30, lqi => 3, isChild => JSON::false},
+        {'0' => '0x0200000000000001', '2' => 0x0400, '6' => -74, '5' => 1, '13' => JSON::false},
+        {extAddress => 2, rloc16 => 0x0402, averageRssi => -20, isChild => JSON::true},
+    ];
+    $report->(10601, '0/53/7', $rows);
+    like($list->(), qr/ffffffffffffffff \(router, -30 dBm\)/, 'uint64 maximum survives WebSocket JSON without precision loss');
+    like($list->(), qr/0200000000000001 \(router, -74 dBm\)/, 'unknown neighbor uses exactly sixteen hex digits');
+    $report->(10601, '0/53/4', $net);
+    $report->(10601, '0/53/1', 2);
+    $report->(10601, '0/53/64', 0x0401);
+    like($list->(), qr/0200000000000001 \(parent, -74 dBm\)/, 'late own Rloc16 identifies the weaker parent');
+    is(ReadingsVal($first->{NAME}, 'rssi', ''), -30, 'strongest non-child RSSI remains independent of parent');
+    is(ReadingsVal($first->{NAME}, 'lqi', ''), 3, 'LQI retains the original strongest-neighbor semantics');
+    $report->(10602, '0/53/4', $net);
+    $report->(10602, '0/51/0', [{'1' => 1, '7' => 4, '4' => 'AgAAAAAAAAE='}]);
+    is(ReadingsVal($second->{NAME}, 'threadExtAddress', ''), '0200000000000001', 'tagged base64 hardware address is decoded in network byte order');
+    like($list->(), qr/MATTER_ThreadSecond \(parent, -74 dBm\)/, 'late identity resolves an existing neighbor list');
+    my $saved_readings = encode_json($first->{READINGS});
+    my $neighbor_html = MATTERDevice_FWDetail('WEB', $first->{NAME}, 'Matter');
+    like($neighbor_html, qr/<a href="\?detail=MATTER_ThreadSecond">MATTER_ThreadSecond<\/a>/,
+        'known neighbor has a native root detail link even without endpoints');
+    like($neighbor_html, qr/<td>parent<\/td><td>-74 dBm<\/td>/, 'parent and RSSI are visible in separate cells');
+    like($neighbor_html, qr/<td>ffffffffffffffff<\/td>/, 'unresolved address remains plain text');
+    unlike($neighbor_html, qr/href="[^"]*ffffffffffffffff/, 'unresolved neighbor does not get a guessed link');
+    is(encode_json($first->{READINGS}), $saved_readings, 'rendering does not publish or replace readings');
+    unlike($list->(), qr/<html>|<a\b/, 'diagnostic reading stays plain text');
+    {
+        local $attr{$first->{NAME}}{diagnostics} = 0;
+        ok(!defined(MATTERDevice_FWDetail('WEB', $first->{NAME}, 'Matter')),
+            'render checks diagnostics even if an old runtime cache is still present');
+    }
+
+    my $writes = $single_writes{$first->{NAME}}{threadNeighborList};
+    $report->(10602, '0/51/0', [{isOperational => JSON::true, type => 4, hardwareAddress => 'AgAAAAAAAAE='}]);
+    is($single_writes{$first->{NAME}}{threadNeighborList}, $writes, 'unchanged named metadata does not republish neighbor reading');
+    $report->(10602, '0/53/63', '144115188075855873');
+    is(ReadingsVal($second->{NAME}, 'threadExtAddress', ''), '0200000000000001', 'decimal own address agrees with hardware bytes');
+    MATTER_ParseMessage($io, '{"event":"attribute_updated","data":[10602,"0/53/63",18446744073709551615]}');
+    is(ReadingsVal($second->{NAME}, 'threadExtAddress', ''), 'ffffffffffffffff', 'unquoted JSON uint64 maximum is preserved exactly by the deployed decoder');
+    $report->(10602, '0/53/63', '144115188075855873');
+    $io->{helper}{pending_config}{106100} = {
+        node_id => 10602, endpoint_id => 0, owner => $second, fuuid => $second->{FUUID},
+        root_fuuid => $second->{FUUID}, created_at => $mock_time,
+        availability_epoch => $second->{helper}{availability_epoch} // 0,
+    };
+    $report->(10602, '0/53/63', '144115188075855873');
+    MATTER_ParseMessage($io, encode_json({message_id => 106100,
+        result => {'0/53/63' => '0x0200000000000002'}}));
+    is(ReadingsVal($second->{NAME}, 'threadExtAddress', ''), '0200000000000001', 'late correlated read cannot replace newer live identity');
+    $io->{helper}{pending_config}{106101} = {
+        node_id => 10602, endpoint_id => 0, owner => $second, fuuid => $second->{FUUID},
+        root_fuuid => $second->{FUUID}, created_at => $mock_time,
+        availability_epoch => $second->{helper}{availability_epoch} // 0,
+    };
+    $report->(10602, '0/53/63', 'not-an-address');
+    MATTER_ParseMessage($io, encode_json({message_id => 106101,
+        result => {'0/53/63' => '0x0200000000000001'}}));
+    is(ReadingsVal($second->{NAME}, 'threadExtAddress', ''), '0200000000000001', 'invalid live identity leaves valid read eligible');
+    for my $bad (undef, {}, '-1', '18446744073709551616', '1e19', '0x12345678901234567', "12\n") {
+        $report->(10602, '0/53/63', $bad);
+        is(ReadingsVal($second->{NAME}, 'threadExtAddress', ''), '0200000000000001', 'invalid own address preserves accepted identity');
+    }
+    for my $bad ('not-base64', 'AAAAAAAA', 'AgAAAAAAAAF=', 'AgAAAAAAAAE=extra') {
+        $report->(10602, '0/51/0', [{isOperational => 1, type => 4, hardwareAddress => $bad}]);
+        is(ReadingsVal($second->{NAME}, 'threadExtAddress', ''), '0200000000000001', 'invalid byte encoding cannot create or replace an identity');
+    }
+    my $long_name = 'ThreadNeighbor_' . ('x' x 60);
+    CommandRename(undef, "$second->{NAME} $long_name");
+    $report->(10601, '0/53/7', [($rows->[1]) x 16]);
+    is(length($list->()), 600, 'resolved long names still obey the 600-character limit');
+    $report->(10601, '0/53/7', $rows);
+    CommandRename(undef, "$second->{NAME} RenamedThreadNeighbor");
+    like($list->(), qr/RenamedThreadNeighbor \(parent, -74 dBm\)/, 'root rename immediately refreshes displayed neighbor name');
+    like(MATTERDevice_FWDetail('WEB', $first->{NAME}, 'Matter'), qr/\?detail=RenamedThreadNeighbor/,
+        'neighbor link follows current root name');
+    CommandRename(undef, "$second->{NAME} Thread<&Neighbor");
+    $neighbor_html = MATTERDevice_FWDetail('WEB', $first->{NAME}, 'Matter');
+    like($neighbor_html, qr/\?detail=Thread%3C%26Neighbor/, 'link target is URL encoded');
+    like($neighbor_html, qr/>Thread&lt;&amp;Neighbor<\/a>/, 'link label is HTML escaped');
+    CommandRename(undef, "$second->{NAME} RenamedThreadNeighbor");
+
+    for my $role (3, 4) {
+        $report->(10601, '0/53/1', $role);
+        like($list->(), qr/\(parent, -74 dBm\)/, 'end device and REED in child location retain parent');
+    }
+    for my $role (0, 1, 5, 6) {
+        $report->(10601, '0/53/1', $role);
+        unlike($list->(), qr/\(parent,/, 'unknown, detached, router and leader have no inferred parent');
+    }
+    $report->(10601, '0/53/1', 2);
+    for my $rloc (0x0400, 0x0601, 0xFC01, 0xFFFF) {
+        $report->(10601, '0/53/64', $rloc);
+        unlike($list->(), qr/\(parent,/, 'router, reserved or invalid locator cannot identify parent');
+    }
+    $report->(10601, '0/53/64', 0x0401);
+    $report->(10601, '0/53/7', [@$rows, {%{$rows->[1]}, extAddress => 3}]);
+    unlike($list->(), qr/\(parent,/, 'duplicate candidate Rloc16 is ambiguous');
+    $report->(10601, '0/53/7', $rows);
+    like($list->(), qr/\(parent,/, 'a unique candidate restores parent marking');
+    my $other = $create->(10602, 'ThreadOtherIO', $defs{ioB});
+    $report->(10602, '0/53/4', $net, $defs{ioB});
+    $report->(10602, '0/53/63', '0x0200000000000001', $defs{ioB});
+    like($list->(), qr/RenamedThreadNeighbor/, 'same address/node on another IO cannot create ambiguity');
+    my $duplicate = $create->(10603, 'ThreadDuplicate');
+    $report->(10603, '0/53/4', '0x8877665544332211');
+    $report->(10603, '0/53/63', '0x0200000000000001');
+    like($list->(), qr/RenamedThreadNeighbor/, 'same address in another Thread network cannot create ambiguity');
+    $report->(10603, '0/53/4', $net);
+    $report->(10603, '0/53/63', '0x0200000000000001');
+    like($list->(), qr/0200000000000001 \(parent,/, 'duplicate identity in same IO/network falls back to hex');
+    unlike(MATTERDevice_FWDetail('WEB', $first->{NAME}, 'Matter'), qr/\?detail=(?:RenamedThreadNeighbor|MATTER_ThreadDuplicate)/,
+        'ambiguous identity is not clickable');
+
+    CommandDelete(undef, $duplicate->{NAME});
+    like($list->(), qr/RenamedThreadNeighbor/, 'deleting duplicate makes the remaining identity unique');
+    CommandAttr(undef, "$second->{NAME} diagnostics 0");
+    unlike($list->(), qr/RenamedThreadNeighbor/, 'disabled diagnostics revoke the runtime identity');
+    CommandAttr(undef, "$second->{NAME} diagnostics 1");
+    unlike($list->(), qr/RenamedThreadNeighbor/, 'enabling diagnostics does not trust saved readings');
+    $report->(10602, '0/53/4', $net);
+    $report->(10602, '0/53/63', '0x0200000000000001');
+    like($list->(), qr/RenamedThreadNeighbor/, 'new reports restore identity');
+    MATTER_ParseMessage($io, encode_json({event => 'node_updated', data => {node_id => 10602, available => JSON::false}}));
+    unlike($list->(), qr/RenamedThreadNeighbor/, 'offline transition revokes identity');
+    $report->(10602, '0/53/63', '0x0200000000000002');
+    ok(!exists($second->{helper}{thread_diagnostics}), 'offline data cannot refill diagnostic cache');
+    MATTER_ParseMessage($io, encode_json({event => 'node_updated', data => {node_id => 10602, available => JSON::true}}));
+    $report->(10602, '0/53/4', $net);
+    $report->(10602, '0/53/63', '0x0200000000000001');
+    like($list->(), qr/RenamedThreadNeighbor/, 'online reports restore address mapping');
+    my $writes_before_close = $single_writes{$first->{NAME}}{threadNeighborList};
+    $io->{helper}{closing} = 1;
+    MATTERDevice_InvalidateAvailability($second);
+    is($single_writes{$first->{NAME}}{threadNeighborList}, $writes_before_close,
+        'IO close does not emit peer presentation events before every root is invalidated');
+    delete $io->{helper}{closing};
+    MATTERDevice_RefreshThreadNeighbors($io);
+    unlike($list->(), qr/RenamedThreadNeighbor/, 'invalidated runtime identity is not resolved');
+    MATTERDevice_UpdateAvailability($second, 1);
+    $report->(10602, '0/53/4', $net);
+    $report->(10602, '0/53/63', '0x0200000000000001');
+    $second->{READINGS}{networkType}{VAL} = 'before-change';
+    $reading_event_hook = sub {
+        my ($device, $reading) = @_;
+        return unless $device eq $second && $reading eq 'threadExtAddress';
+        MATTERDevice_InvalidateIdentity($second);
+    };
+    $report->(10602, '0/51/0', [{isOperational => 1, type => 4, hardwareAddress => 'AgAAAAAAAAI='}]);
+    undef $reading_event_hook;
+    is(ReadingsVal($second->{NAME}, 'networkType', ''), 'before-change',
+        'diagnostic event changing identity prevents the old networkType from being published afterwards');
+    ok(!exists($second->{helper}{thread_diagnostics}), 'reentrant identity change leaves no old runtime cache');
+    unlike($list->(), qr/RenamedThreadNeighbor/, 'Matter identity change revokes old name mapping');
+
+    MATTERDevice_InvalidateAvailability($first);
+    ok(!exists($first->{helper}{thread_diagnostics}), 'IO loss/startup invalidates runtime topology');
+    $report->(10601, '0/53/7', $rows);
+    ok(!exists($first->{helper}{thread_diagnostics}), 'unknown availability blocks diagnostic reports');
+    is(scalar(@timers), $timer_count, 'identity and parent formatting introduce no timers');
+    is(scalar(@sent_requests), $sends, 'identity and parent formatting introduce no requests');
+    CommandDelete(undef, $_->{NAME}) for ($first, $second, $other);
+};
+
 subtest 'All module public reading names follow one naming policy' => sub {
     my %native = map {$_=>1} qw(state associatedWith IODev measured-temp desired-temp desired-temp-cool);
     my @names;
@@ -6287,7 +6522,8 @@ subtest 'All module public reading names follow one naming policy' => sub {
         push @names, $source =~ /\$readings\{([a-zA-Z0-9_]+)\}/g;
     }
     my %seen;
-    for my $name (grep {!$seen{$_}++} @names) {
+    # Underscored conversion keys carry runtime topology, never public readings.
+    for my $name (grep {!/^_/ && !$seen{$_}++} @names) {
         ok($native{$name} || $name =~ /\A\.?[a-z][a-zA-Z0-9]*\z/,"canonical public name: $name");
     }
     is(MATTER_CredentialReadingId(7),'7','numeric credential IDs stay readable');
@@ -6311,7 +6547,7 @@ subtest 'Default source readings decode protocol states before publication' => s
     my $root = MATTERDevice_LookupRoot($io, 99400);
     my %ep = map { $_->{endpoint_id} => $_ } MATTERDevice_NodeChildren($root);
     my @sources = (
-        [1,92,0,'alarmExpressedState','normal'],
+        [1,92,0,'alarm','normal'],
         [2,91,0,'airQuality','fair'],
         [3,258,10,'wcOperationalStatus','global: opening / lift: opening / tilt: closing'],
     );
@@ -6325,6 +6561,14 @@ subtest 'Default source readings decode protocol states before publication' => s
         is(MATTERDevice_DefaultState($ep{$epid}),$expected,"$reading default uses the same value");
         ok(!exists $ep{$epid}{READINGS}{state},'no derived state reading is created');
     }
+    ok(!exists $ep{1}{READINGS}{alarmExpressedState},'initial snapshot publishes only alarm, not the old reading');
+    my @alarm_values = qw(normal smoke_alarm co_alarm battery_alert testing hardware_fault end_of_service interconnect_smoke interconnect_co);
+    for my $raw (0..$#alarm_values) {
+        $live->(1,92,0,$raw);
+        is(ReadingsVal($ep{1}{NAME},'alarm',''),$alarm_values[$raw],"alarm live enum $raw retains its Matter meaning");
+        is(MATTERDevice_DefaultState($ep{1}),$alarm_values[$raw],'alarm display uses the new functional reading');
+    }
+    ok(!exists $ep{1}{READINGS}{alarmExpressedState},'live reports do not publish an alias');
     is_deeply(\@sent,[],'automatic conversion sends no requests');
     my $timer_count = scalar @timers;
     # Each valid combination has an explicit global/lift/tilt interpretation.
@@ -6352,10 +6596,18 @@ subtest 'Default source readings decode protocol states before publication' => s
     # values cannot supersede a valid pending read; newer valid values do.
     is(MATTERDevice_Set($ep{1},$ep{1}{NAME},'getConfig'),undef,'explicit alarm read starts');
     my $id=$sent[-1]{message_id};
+    # A legacy saved reading is not copied, interpreted or silently deleted.
+    delete $ep{1}{READINGS}{alarm};
+    my $legacy = { VAL => 'normal', TIME => 'legacy-time' };
+    $ep{1}{READINGS}{alarmExpressedState} = $legacy;
+    is(MATTERDevice_DefaultState($ep{1}),'unknown','old saved reading is not interpreted as a fresh alarm');
     $live->(1,92,0,'co_alarm');
+    ok(!exists $ep{1}{READINGS}{alarm},'invalid report cannot create a new alarm from an obsolete saved reading');
     ok(!exists $io->{helper}{pending_config}{$id}{live_values}{'1/92/0'},'human-readable input is not accepted as a protocol enum');
     MATTER_ParseMessage($io,encode_json({message_id=>$id,result=>{'1/92/0'=>1}}));
-    is(ReadingsVal($ep{1}{NAME},'alarmExpressedState',''),'smoke_alarm','valid read remains applicable after invalid live data');
+    is(ReadingsVal($ep{1}{NAME},'alarm',''),'smoke_alarm','valid read remains applicable after invalid live data');
+    is_deeply($ep{1}{READINGS}{alarmExpressedState},{VAL=>'normal',TIME=>'legacy-time'},'getConfig neither updates nor deletes the obsolete saved reading');
+    is(MATTERDevice_DefaultState($ep{1}),'smoke_alarm','valid getConfig supplies the new alarm display');
     is(MATTERDevice_Set($ep{2},$ep{2}{NAME},'getConfig'),undef,'explicit air-quality read starts');
     $id=$sent[-1]{message_id};
     $live->(2,91,0,6);
@@ -6382,5 +6634,141 @@ subtest 'Default source readings decode protocol states before publication' => s
     is_deeply($ep{3}{READINGS}{wcOperationalStatus},$cover_before,'disabled endpoint retains its readable bitmap');
     is(scalar(@timers),$timer_count,'conversions add no timers');
 };
+
+subtest 'Issue 103: bridged endpoint identity, composition and reachability' => sub {
+    my @sent;
+    my $io = $defs{bridgeIO} = {NAME=>'bridgeIO', TYPE=>'MATTER', CD=>1,
+        websocket=>1, ws_status=>'connected', helper=>{},
+        test_send_text=>sub { push @sent, decode_json($_[0]); 1 }};
+    my $snapshot = {node_id=>99500, name=>'Bridge103', available=>JSON::true,
+        attributes=>{
+            '0/29/3'=>[1,10,11,20,21], '1/29/0'=>[{deviceType=>14}], '1/29/3'=>[10,11,20,21],
+            '10/29/0'=>[{deviceType=>19}], '10/29/3'=>[11], '10/57/17'=>JSON::true,
+            '11/29/0'=>[{deviceType=>266}], '11/6/0'=>JSON::true,
+            '11/6/65529'=>[0,1],
+            '20/29/0'=>[{deviceType=>19}], '20/29/3'=>[21], '20/57/17'=>JSON::false,
+            '21/29/0'=>[{deviceType=>266}], '21/6/0'=>JSON::true,
+        }};
+    MATTER_ProcessNode($io,$snapshot);
+    my $root=$defs{MATTER_Bridge103};
+    my %ep=map {$_=>$defs{"MATTER_Bridge103_EP$_"}} (1,10,11,20,21);
+    my $live=sub {my ($path,$v)=@_; MATTERDevice_ProcessMessage($root,
+        {event=>'attribute_updated', data=>[99500,$path,$v]});};
+    is_deeply([map {$ep{$_}{parentEndpoint}} (1,10,11,20,21)],[0,1,10,1,20],
+        'full-family PartsLists resolve direct parents');
+    is(ReadingsVal($ep{11}{NAME},'associatedWith',''),'MATTER_Bridge103 MATTER_Bridge103_EP10','root and immediate container are linked');
+    is(ReadingsVal($ep{10}{NAME},'deviceTypes',''),'Bridged node','readable structural type');
+    is(ReadingsVal($ep{11}{NAME},'deviceTypes',''),'On/Off plug-in unit','readable functional type');
+    is($ep{1}{STATE},'online','aggregator follows root');
+    is($ep{10}{STATE},'online','bridged container follows its Reachable');
+    is($ep{20}{STATE},'offline','different bridged device can be offline');
+    is(ReadingsVal($ep{11}{NAME},'state',''),'on','reachable physical value accepted');
+    ok(!exists($ep{21}{READINGS}{state}),'unreachable snapshot never imports an on state');
+    is(ReadingsVal($ep{21}{NAME},'available',''),'false','functional child inherits bridged availability');
+    my $before={%{$ep{11}{READINGS}{state}}};
+    $live->('10/57/17',JSON::false); $live->('11/6/0',JSON::false);
+    is_deeply($ep{11}{READINGS}{state},$before,'bridged offline preserves state and timestamp');
+    is($ep{10}{STATE},'offline','live unreachable updates container display');
+    $live->('10/57/17','false');
+    is($ep{10}{helper}{bridged_reachable},0,'invalid string cannot change Reachable');
+    $live->('10/57/17',JSON::true); $live->('11/6/0',JSON::false);
+    is(ReadingsVal($ep{11}{NAME},'state',''),'off','online resumes ordinary telemetry');
+    MATTERDevice_UpdateAvailability($root,0);
+    is($ep{10}{STATE},'offline','root offline overrides bridge Reachable');
+    MATTERDevice_UpdateAvailability($root,1);
+    is($ep{10}{STATE},'unknown','returning root needs fresh bridged Reachable');
+    is(ReadingsVal($ep{11}{NAME},'available',''),'unknown','unknown is not fabricated true');
+    $live->('11/6/0',JSON::true);
+    is(ReadingsVal($ep{11}{NAME},'state',''),'off','unknown bridged availability blocks physical values');
+    $live->('10/57/17',JSON::true);
+    # A pending read from before an offline/online cycle must not replay values.
+    is(MATTERDevice_Set($ep{11},$ep{11}{NAME},'getConfig'),undef,'getConfig uses existing correlated read path');
+    my $request=$sent[-1]{message_id};
+    $live->('10/57/17',JSON::false); $live->('10/57/17',JSON::true);
+    MATTER_ParseMessage($io,encode_json({message_id=>$request,result=>{'11/6/0'=>JSON::true}}));
+    is(ReadingsVal($ep{11}{NAME},'state',''),'off','read from before bridged availability cycle is discarded');
+    $io->{helper}{pending_command}{'bridge-old-snapshot'}='get_nodes';
+    $live->('10/57/17',JSON::false); $live->('10/57/17',JSON::true);
+    MATTER_ParseMessage($io,encode_json({message_id=>'bridge-old-snapshot',result=>[$snapshot]}));
+    is(ReadingsVal($ep{11}{NAME},'state',''),'off','old discovery cannot replay data across bridged availability cycle');
+    # Preserve unrelated associations and replace only the module-owned parent.
+    $ep{11}{READINGS}{associatedWith}{VAL}.=' UserLink';
+    $live->('10/29/3',[]); $live->('20/29/3',[11,21]);
+    is($ep{11}{parentEndpoint},20,'live composition moves direct parent');
+    is(ReadingsVal($ep{11}{NAME},'associatedWith',''),'MATTER_Bridge103 UserLink MATTER_Bridge103_EP20','old parent removed, user link retained');
+    is(ReadingsVal($ep{11}{NAME},'available',''),'false','new container uses its own reported Reachable');
+    $live->('20/57/17',JSON::true);
+    is(CommandRename(undef,'MATTER_Bridge103_EP20 RenamedContainer'),undef,'container can be renamed independently');
+    $live->('20/29/3',[11,21]);
+    like(ReadingsVal($ep{11}{NAME},'associatedWith',''),qr/\bRenamedContainer\b/,'native parent rename updates link');
+    $live->('20/29/3',[21]); $live->('10/29/3',[11]);
+    unlike(ReadingsVal($ep{11}{NAME},'associatedWith',''),qr/RenamedContainer/,'numeric parent provenance removes renamed old parent');
+    $live->('11/29/0',[{deviceType=>19},{deviceType=>266},{deviceType=>0xFFF01234}]);
+    is(ReadingsVal($ep{11}{NAME},'deviceTypes',''),'Bridged node, On/Off plug-in unit, 0xFFF01234','all types retained, including unknown IDs');
+    $live->('11/57/17',JSON::true);
+    is($ep{11}{STATE},'off','functional type has display priority over Bridged Node');
+    CommandAttr(undef,"$ep{10}{NAME} stateFormat Custom");
+    $live->('10/57/17',JSON::false);
+    is($attr{$ep{10}{NAME}}{stateFormat},'Custom','user format is retained');
+    CommandAttr(undef,"$ep{11}{NAME} disable 1");
+    my $disabled={%{$ep{11}{READINGS}{state}}};
+    $live->('11/6/0',JSON::true);
+    is_deeply($ep{11}{READINGS}{state},$disabled,'disable still preserves physical readings');
+    $live->('11/29/3',[42]);
+    is_deeply($ep{11}{helper}{parts_list},{42=>1},'structural composition remains active while disabled');
+    my $parents=[map {$_->{parentEndpoint}} values %ep];
+    $live->('10/29/3',[10]); $live->('10/29/3',[undef]);
+    is_deeply([map {$_->{parentEndpoint}} values %ep],$parents,'invalid/self PartsList does not replace hierarchy');
+    my $io2=$defs{bridgeIO2}={NAME=>'bridgeIO2',TYPE=>'MATTER',helper=>{}};
+    MATTER_ProcessNode($io2,{%$snapshot,name=>'Bridge103Other'});
+    my $other=$defs{MATTER_Bridge103Other_EP11};
+    is($other->{parentEndpoint},10,'same node ID on second IO resolves its own hierarchy');
+    like(ReadingsVal($other->{NAME},'associatedWith',''),qr/Bridge103Other_EP10/,'parent links stay within owning IO');
+    is(ReadingsVal($other->{NAME},'available',''),'true','first bridge offline does not affect other IO');
+    $live->('0/29/3',[1,65535]);
+    ok(!exists($defs{MATTER_Bridge103_EP65535}),'invalid whole PartsList cannot autocreate an endpoint');
+    MATTERDevice_InvalidateAvailability($root);
+    is($ep{1}{STATE},'unknown','IO invalidation clears infrastructure display');
+    is(MATTERDevice_EndpointAvailability($ep{20}),undef,'old available reading never grants online status');
+};
+
+subtest 'Utility labels reuse Descriptor processing without changing endpoint roles' => sub {
+    my $io=$defs{utilityLabelIO}={NAME=>'utilityLabelIO',TYPE=>'MATTER',helper=>{}};
+    MATTER_ProcessNode($io,{node_id=>99502,name=>'UtilityLabels',available=>JSON::true,attributes=>{
+        '0/29/0'=>[{deviceType=>0x0012},{deviceType=>0x0016}],
+        '1/29/0'=>[{deviceType=>0x0011}],
+        '2/29/0'=>[{deviceType=>0x0012}],
+        '3/29/0'=>[{deviceType=>0x0014}],
+        '4/29/0'=>[{deviceType=>0x0011},{deviceType=>0x010A}], '4/6/0'=>JSON::true,
+        '5/29/0'=>[{deviceType=>0xFFF01234}],
+    }});
+    my $root=$defs{MATTER_UtilityLabels};
+    is(ReadingsVal($root->{NAME},'deviceTypes',''),'OTA Requestor, Root node','reported root types are readable');
+    for my $row ([1,'Power Source'],[2,'OTA Requestor'],[3,'OTA Provider']) {
+        my ($ep,$label)=@$row;
+        my $child=$defs{"MATTER_UtilityLabels_EP$ep"};
+        is(ReadingsVal($child->{NAME},'deviceTypes',''),$label,'utility deviceTypes name');
+        is(MATTERDevice_EndpointType($child),$label,'endpoint detail uses same central name');
+        is($attr{$child->{NAME}}{group},'Matter Infrastructure','utility remains infrastructure');
+    }
+    # Existing configured groups stay user-owned; only current default names follow types.
+    $attr{MATTER_UtilityLabels_EP1}{group}='Matter Infrastruktur';
+    MATTERDevice_EnsureTypeGroup($defs{MATTER_UtilityLabels_EP1});
+    is($attr{MATTER_UtilityLabels_EP1}{group},'Matter Infrastruktur','saved German group is not automatically renamed');
+    MATTERDevice_ProcessAttributeValue($defs{MATTER_UtilityLabels_EP2},29,0,[{deviceType=>0x010A}]);
+    is($attr{MATTER_UtilityLabels_EP2}{group},'On/Off plug-in unit','English default group follows a changed functional type');
+    MATTERDevice_ProcessAttributeValue($defs{MATTER_UtilityLabels_EP2},29,0,[{deviceType=>0x0012}]);
+    is($attr{MATTER_UtilityLabels_EP2}{group},'Matter Infrastructure','functional group returns to the English structural default');
+    my $plug=$defs{MATTER_UtilityLabels_EP4};
+    is(ReadingsVal($plug->{NAME},'deviceTypes',''),'Power Source, On/Off plug-in unit','all declared types remain visible');
+    is($attr{$plug->{NAME}}{group},'On/Off plug-in unit','functional group retains priority');
+    is($plug->{STATE},'on','functional display retains priority');
+    is(ReadingsVal('MATTER_UtilityLabels_EP5','deviceTypes',''),'0xFFF01234','unknown IDs keep hexadecimal fallback');
+    $root->{READINGS}{deviceTypes}{VAL}='0x0012, Root node';
+    MATTERDevice_ProcessAttributeValue($root,29,0,[{deviceType=>0x0012},{deviceType=>0x0016}]);
+    is(ReadingsVal($root->{NAME},'deviceTypes',''),'OTA Requestor, Root node','same Descriptor IDs refresh the previous fallback name');
+};
+
+is(scalar(@odd_hash_warnings), 0, 'request bookkeeping builds no shifted anonymous hashes');
 
 done_testing();

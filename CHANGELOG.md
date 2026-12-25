@@ -8,6 +8,30 @@ installed CHANGED baseline for each additional update source, so its output is
 
 ## History
 
+- 2026-12-25  MATTER V0.49 / MATTERDevice V0.58 (#116): Store request timestamps in scalar context. The two-value list result of gettimeofday shifted hash keys, logged "Odd number of elements in anonymous hash" and discarded the 300-second updateFirmware timeout in favor of the 120-second fallback. Model the list result in the callback tests. No reading, command or configuration change; hardware untested.
+
+- 2026-12-19  MATTERDevice V0.57 (#114): Rename the Smoke/CO functional reading and event from alarmExpressedState to alarm. Keep all nine Matter ExpressedState values, validation, reachability and default presentation unchanged apart from the source reading name. No alias, automatic migration or historical log rewrite. Review explicit reading references. MATTER remains V0.48.
+
+- 2026-12-08  MATTERDevice V0.56: Return undef explicitly after successful root lifecycle notification; avoid spurious NTFY return logs without changing availability or events. MATTER remains V0.48.
+
+- 2026-11-28  MATTERDevice V0.55: Use the English automatic structural endpoint group Matter Infrastructure. Keep existing custom group assignments; do not rewrite saved German group names. Align README, DE/EN commandref and grouping regressions. MATTER remains V0.48.
+
+- 2026-11-28  MATTERDevice V0.54 (#110): Keep endpoint and Thread-neighbor data columns compact inside the existing full-width FHEMWEB tables. An empty trailing column takes unused width on the right; preserve theme styling, links, diagnosis gating and all readings. No global CSS, new configuration or device traffic. MATTER remains V0.48.
+
+- 2026-11-28  MATTERDevice V0.53 (#108): Add clickable known Thread neighbors with role/parent and RSSI to the existing root detail page, only with diagnostics enabled and usable runtime data. Share the row resolver with the unchanged plain-text reading; preserve endpoint navigation. Render on page load without polling, extra readings or HTML in events/logging/API values. Add callback and actual-FHEMWEB tests in both encodings. MATTER remains V0.48.
+
+- 2026-11-28  MATTERDevice V0.52 (#106): Format Thread neighbor addresses as exact 16-digit hex, resolve unique current-session root identities on the same IO/ExtendedPanId and mark a unique parent from child Rloc16/role. Add opt-in threadExtAddress/threadRloc16 from supplied Thread diagnostics and Base64 Thread interface addresses. Refresh names/parent presentation on later metadata and native lifecycle changes; preserve strongest-neighbor RSSI/LQI, offline gates and passive operation. No polling, route tracking or migration. Automated callback/real-FHEM coverage; hardware untested.
+
+- 2026-11-28  MATTERDevice V0.51: Complete utility device-type labels for Power Source (0x0011), OTA Requestor (0x0012) and OTA Provider (0x0014). Reuse the central labels for deviceTypes and endpoint descriptions; preserve structural grouping and functional display priority. Cover reported root/endpoint labels with callback and actual-FHEM regressions. MATTER remains V0.48.
+
+- 2026-11-27  MATTERDevice V0.50 (#103): Add readable deviceTypes, direct parentEndpoint from full-family PartsList and native root/parent links with rename-safe persisted ownership. Combine node availability with enclosing Bridged Node Reachable for bridged endpoints; retain physical values during offline/unknown, invalidate stale reads and display pure Aggregator/Bridged Node status as online/offline/unknown. Preserve functional grouping, user formats and disable. Add callback/actual-core bridge lifecycle tests; hardware untested. MATTER remains V0.48.
+
+- 2026-11-27  MATTERDevice V0.49 (#101): Normal root rename carries endpoints to <newRootName>_EP<endpoint_id>. Endpoint renameWithRoot=0 preserves individual names; direct endpoint rename stays local. Preflight all endpoint targets; conflicts leave all endpoint names unchanged while the root keeps its new name. Preserve IDs, attributes, readings and native FHEM rename paths. Add actual-core regressions in both encodings; no Matter server/hardware validation.
+
+- 2026-11-27  MATTER V0.48 / MATTERDevice V0.48 (#99): Introduce independently maintained module versions. Show the IO module version in its FVERSION internal and the Device module version on every root and endpoint, including after reload. Replace the IO VERSION display; keep server/device firmware separate and retain the common update channel. Update project versioning rules and DE/EN commandref; cover independent updates and lifecycle paths with the actual FHEM core.
+
+- 2026-11-26  MATTER V0.47: Format electrical frequency in Hz with exactly three decimal places for live reports, snapshots and getConfig. Preserve mHz-to-Hz scaling and input validation; no device-specific correction. Add callback and actual-FHEM reading regressions.
+
 - 2026-11-24  MATTER V0.46: Rename water_leak to waterSensor. Water detection now reports wet (previously leak). The clear value remains dry. Endpoint state uses the same wet/dry values.
 
 - 2026-11-24  MATTER V0.45 (#93): Remove three historical configuration migrations (extra endpoint DEF root-name field, root stateFormat=available auto-deletion, and old node group rewriting). Reject obsolete endpoint DEF syntax; preserve explicitly configured display formats and groups. Remove upgrade instructions from README, DE/EN commandref and current rules while retaining historical changelog, startup lifecycle, identity protection, device-type grouping, current lowerCamelCase readings and source provenance. Extend regression tests. Hardware untested.
