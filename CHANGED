@@ -1,1 +1,1 @@
-2026-12-19  MATTERDevice V0.57 (#114): Rename alarmExpressedState to alarm; Matter alarm values and validation unchanged. Breaking reading/event name change, no alias or migration. MATTER remains V0.48.
+2026-12-25  MATTER V0.49 / MATTERDevice V0.58 (#116): Fix request timestamps (Perl warning "Odd number of elements in anonymous hash"); updateFirmware again uses its 300-second timeout instead of 120 seconds.

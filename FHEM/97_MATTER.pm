@@ -14,7 +14,7 @@ use Digest::SHA qw(sha1_base64);
 
 our $readingFnAttributes;
 
-my $MATTER_version = "V0.48 27.11.2026";
+my $MATTER_version = "V0.49 25.12.2026";
 
 my $MATTER_connect_timeout = 10; # TCP connection plus WebSocket upgrade
 my $MATTER_ping_interval = 30;
@@ -192,7 +192,7 @@ sub MATTER_Set {
         return "MATTER: Cannot allocate request ID" unless defined($msg_id);
         $hash->{helper}{pending_command}{$msg_id} = "commission";
         $hash->{helper}{commissioning_active} = {
-            message_id => $msg_id, mode => $mode, started_at => gettimeofday()
+            message_id => $msg_id, mode => $mode, started_at => scalar(gettimeofday())
         };
 
         my $payload = {
