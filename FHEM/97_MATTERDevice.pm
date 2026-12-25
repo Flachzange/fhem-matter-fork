@@ -13,7 +13,7 @@ use Scalar::Util qw(blessed);
 our $init_done; # FHEM startup: statefile and attributes are not yet restored
 our $unicodeEncoding; # FHEM supports both unicode and legacy UTF-8 byte strings.
 
-my $MATTERDevice_version = "V0.57 19.12.2026";
+my $MATTERDevice_version = "V0.58 25.12.2026";
 
 # Globale Matter-Metadaten-IDs. Sie werden unabhängig von der clusterspezifischen
 # Attributdefinition verarbeitet. EventList (0xFFFA) wird für ältere
@@ -902,7 +902,7 @@ sub MATTERDevice_RequestCapabilityRefresh($) {
         all_endpoints => 1, capability_only => 1,
         root_fuuid => $root->{FUUID},
         availability_epoch => $root->{helper}{availability_epoch} // 0,
-        created_at => gettimeofday(),
+        created_at => scalar(gettimeofday()),
     };
     # No physical OnOff, brightness or measurement values are requested.
     my $payload = {
@@ -1902,7 +1902,7 @@ sub MATTERDevice_Set($$@) {
                 root_fuuid => $root ? $root->{FUUID} : undef,
                 availability_epoch => $root ?
                     ($root->{helper}{availability_epoch} // 0) : 0,
-                created_at => gettimeofday()
+                created_at => scalar(gettimeofday())
             };
 
             my $config_payload = {
@@ -2278,7 +2278,7 @@ sub MATTERDevice_SendRequests {
             node_id => $hash->{node_id}, endpoint_id => $hash->{endpoint_id} // 0,
             attribute_path => $payload->{args}{attribute_path},
             reading => $reading, group => $group,
-            started_at => gettimeofday(), timeout => $timeout,
+            started_at => scalar(gettimeofday()), timeout => $timeout,
         };
     }
     # Install ownership before send: a callback may complete or close the IO.

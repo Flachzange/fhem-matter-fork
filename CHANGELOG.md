@@ -8,6 +8,8 @@ installed CHANGED baseline for each additional update source, so its output is
 
 ## History
 
+- 2026-12-25  MATTER V0.49 / MATTERDevice V0.58 (#116): Store request timestamps in scalar context. The two-value list result of gettimeofday shifted hash keys, logged "Odd number of elements in anonymous hash" and discarded the 300-second updateFirmware timeout in favor of the 120-second fallback. Model the list result in the callback tests. No reading, command or configuration change; hardware untested.
+
 - 2026-12-19  MATTERDevice V0.57 (#114): Rename the Smoke/CO functional reading and event from alarmExpressedState to alarm. Keep all nine Matter ExpressedState values, validation, reachability and default presentation unchanged apart from the source reading name. No alias, automatic migration or historical log rewrite. Review explicit reading references. MATTER remains V0.48.
 
 - 2026-12-08  MATTERDevice V0.56: Return undef explicitly after successful root lifecycle notification; avoid spurious NTFY return logs without changing availability or events. MATTER remains V0.48.

@@ -56,7 +56,14 @@ sub RemoveInternalTimer {
 }
 sub InternalTimer { push @timers, { at => $_[0], callback => $_[1], owner => $_[2] }; }
 my $mock_time = 1;
-sub gettimeofday { return $mock_time; }
+# Time::HiRes, imported by fhem.pl, returns (seconds, microseconds) in list
+# context. A scalar-only stub hides shifted keys in anonymous hashes.
+sub gettimeofday { return wantarray ? (int($mock_time), 0) : $mock_time; }
+my @odd_hash_warnings;
+$SIG{__WARN__} = sub {
+    push @odd_hash_warnings, $_[0] if $_[0] =~ /Odd number of elements/;
+    warn $_[0];
+};
 # fhem.pl TimeNow returns local wall-clock time in this format. Keep the
 # clock deterministic so repeated unchanged messages can advance reception.
 sub TimeNow { return sprintf('2026-11-18 12:00:%02d', $mock_time % 60); }
@@ -3193,6 +3200,12 @@ subtest 'Issue 36 OTA eligibility and install lifecycle' => sub {
     is($set->($install), undef, 'install sent');
     like($set->($install), qr/Unknown argument/, 'double install rejected');
     ok(!$can->($root, $check), 'another check cannot replace active install target');
+    my $install_id = $requests[-1]{message_id};
+    $io->{helper}{pending_command}{$install_id}{started_at} = gettimeofday() - 299;
+    delete $io->{helper}{pending_pong};
+    MATTER_Heartbeat($io);
+    ok(exists($io->{helper}{pending_command}{$install_id}), 'install keeps its 300 second timeout');
+    is($status->(), 'requested', 'install is not reported as timed out after 299 seconds');
     $timeout->();
     is(scalar(grep {$_->{command} eq 'update_node'} @requests), 1, 'no duplicate or automatic retry');
     $offer->(101);
@@ -6755,5 +6768,7 @@ subtest 'Utility labels reuse Descriptor processing without changing endpoint ro
     MATTERDevice_ProcessAttributeValue($root,29,0,[{deviceType=>0x0012},{deviceType=>0x0016}]);
     is(ReadingsVal($root->{NAME},'deviceTypes',''),'OTA Requestor, Root node','same Descriptor IDs refresh the previous fallback name');
 };
+
+is(scalar(@odd_hash_warnings), 0, 'request bookkeeping builds no shifted anonymous hashes');
 
 done_testing();
