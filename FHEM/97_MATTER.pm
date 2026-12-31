@@ -14,7 +14,7 @@ use Digest::SHA qw(sha1_base64);
 
 our $readingFnAttributes;
 
-my $MATTER_version = "V0.49 25.12.2026";
+my $MATTER_version = "V0.50 31.12.2026";
 
 my $MATTER_connect_timeout = 10; # TCP connection plus WebSocket upgrade
 my $MATTER_ping_interval = 30;
@@ -59,6 +59,11 @@ sub MATTER_Define {
         return "too few parameters: define <name> MATTER <IP> <PORT>";    
     }
     
+    # Discovery calls the device module before CommandDefine can autoload it.
+    # LoadModule also returns the requested name for an unknown module.
+    return "MATTER: cannot load a compatible 97_MATTERDevice.pm; check the FHEM log and update both modules"
+        unless LoadModule('MATTERDevice') eq 'MATTERDevice' && defined &MATTERDevice_LookupRoot;
+
     my $name = $param[0];
     $hash->{ip}   = $param[2];
     $hash->{port} = $param[3] // 5580;

@@ -86,6 +86,7 @@ my $perl = sub {
 my $literal = sub { my $s = encode_json($_[0]); $s =~ s/([\\'])/\\$1/g; return "JSON::decode_json('$s')"; };
 my $device = sub { return decode_json($cmd->("jsonlist2 $_[0]"))->{Results}[0]; };
 my $state = sub { return $device->($_[0])->{Internals}{STATE}; };
+is($perl->('defined(&MATTERDevice_LookupRoot) ? 1 : 0'), '0', 'clean start without MATTERDevice');
 is($cmd->('define io MATTER 127.0.0.1 9; attr io disable 1'), '', 'local synthetic IO is defined without an external server');
 like($device->('io')->{Internals}{FVERSION}, qr/^V\d+\.\d+ \d{2}\.\d{2}\.\d{4}$/,
     'IO exposes its module version through the actual core');
@@ -130,10 +131,10 @@ for my $i (0..$#cases) {
     $attributes{"$ep/29/0"} = [{deviceType => $type, revision => 1}];
     $attributes{"$ep/$_"} = $attrs->{$_} for keys %$attrs;
 }
-$cmd->('reload 97_MATTERDevice');
 
 my $snapshot = {node_id => 98900, name => 'Display', available => JSON::true, attributes => \%attributes};
-$perl->('MATTER_ProcessNode($defs{io}, ' . $literal->($snapshot) . ')');
+is($perl->('MATTER_ProcessNode($defs{io}, ' . $literal->($snapshot) . '); return $defs{MATTER_Display}{node_id}'),
+    '98900', 'first snapshot creates a root without a saved device or manual reload');
 for my $case (@cases) {
     my ($type,undef,$expected) = @$case;
     is($state->($name_for{$type}), $expected, sprintf '0x%04X: default after actual reading/notification path', $type);

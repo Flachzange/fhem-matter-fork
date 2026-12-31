@@ -64,6 +64,8 @@ The original [tostmann/THBR](https://github.com/tostmann/THBR) uses a host-based
 
 ## Installation and updates
 
+Install both modules together. Defining the IO loads `97_MATTERDevice.pm` before connecting, even without saved nodes. If loading fails, check the FHEM log and update both files before retrying the definition.
+
 Enter the following commands in the **FHEM command line**.
 
 1. Inspect currently registered update sources:
