@@ -217,8 +217,22 @@ sub CommandRename {
 
 # FHEM exports stateFormat through readingFnAttributes, not the global list.
 $readingFnAttributes = 'stateFormat:textField-long';
-require './FHEM/97_MATTERDevice.pm';
 require './FHEM/97_MATTER.pm';
+
+# FHEM returns the requested name for an unknown module and UNDEFINED
+# when loading a registered module fails.
+sub LoadModule { return $_[0]; }
+{
+    my $io = { NAME => 'coldIO', TYPE => 'MATTER' };
+    my $def = 'coldIO MATTER 127.0.0.1 5580';
+    like(MATTER_Define($io, $def), qr/MATTERDevice/, 'missing device module rejects IO definition');
+    # A failed load can leave a partially compiled symbol behind.
+    local *MATTERDevice_LookupRoot = sub { return undef };
+    local *LoadModule = sub { return 'UNDEFINED' };
+    like(MATTER_Define($io, $def), qr/MATTERDevice/, 'failed module load rejects IO definition');
+    is(scalar @timers, 0, 'no connection scheduled without device module');
+}
+require './FHEM/97_MATTERDevice.pm';
 
 # Capture or reject encoded messages only for fixtures that request it.
 # Socket-based protocol tests keep the real WebSocket framing and writer.
