@@ -1,1 +1,1 @@
-2026-12-31  MATTER V0.50 fixes a startup crash during discovery without saved Matter devices. MATTERDevice remains V0.58.
+2026-12-31  MATTERDevice V0.59 logs the routine "Defined node_id" message at level 4 instead of 3. MATTER remains V0.50.
