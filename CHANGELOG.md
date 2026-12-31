@@ -8,6 +8,8 @@ installed CHANGED baseline for each additional update source, so its output is
 
 ## History
 
+- 2026-12-31  MATTERDevice V0.59: Log the routine per-device "Defined node_id" message at level 4 instead of 3, so it no longer appears for every root and endpoint at startup with the default verbose 3. Message text and define behavior unchanged. MATTER remains V0.50.
+
 - 2026-12-31  MATTER V0.50: Load MATTERDevice before connecting so the first node can be discovered without saved devices. Reject the IO definition if loading fails or MATTERDevice_LookupRoot is missing. MATTERDevice remains V0.58.
 
 - 2026-12-25  MATTER V0.49 / MATTERDevice V0.58 (#116): Store request timestamps in scalar context. The two-value list result of gettimeofday shifted hash keys, logged "Odd number of elements in anonymous hash" and discarded the 300-second updateFirmware timeout in favor of the 120-second fallback. Model the list result in the callback tests. No reading, command or configuration change; hardware untested.
